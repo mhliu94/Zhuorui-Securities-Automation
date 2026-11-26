@@ -95,7 +95,7 @@ class CommandExecutor:
         except Exception as exc:
             self._report_session_error(exc, client)
             record = self.journal.get(command.command_id)
-            if record["state"] in {"dispatching", "submitted"}:
+            if record["state"] in {"dispatching", "submitted", "unknown"}:
                 # Every dispatched operation handles its own outcome. A journal
                 # failure or unexpected exception after dispatch is uncertain.
                 self.journal.update(command.command_id, "unknown", message="Execution interrupted after dispatch.")
@@ -104,6 +104,11 @@ class CommandExecutor:
                 message = str(exc) if isinstance(exc, ApiError) else "Command could not be prepared; no broker order was sent."
                 self.journal.update(command.command_id, "rejected", message=message)
                 self.emit(command, "rejected", message)
+
+    def reject_before_execution(self, command, reason, issued_at=None):
+        if not isinstance(command, CancelCommand):
+            self.journal.claim(command.command_id, asdict(command), semantic_digest=command_fingerprint(command),
+                               refusal=reason, issued_at=issued_at)
 
     def submit(self, client, command):
         quantity, price = command.quantity, command.limit_price

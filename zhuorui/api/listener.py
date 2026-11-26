@@ -221,7 +221,7 @@ class ClientProvider:
 
 
 def record_command_result(command, status, message, **extra):
-    """Keep command outcomes local; only broker order snapshots go to Kafka."""
+    """Log command outcomes; the publisher delivers durable order feedback separately."""
     fields = {"status": status, "command_id": extra.get("command_id")}
     if command is not None:
         fields["command_id"] = command.command_id
@@ -244,9 +244,16 @@ def handle_record(record, config, settings, executor, emit):
         latency.received(payload, record, received_ms)
         log_event("api.commands", "Matching command received.", partition=record.partition, offset=record.offset)
         stamp = getattr(record, "timestamp", None)
-        if not isinstance(stamp, (int, float)) or isinstance(stamp, bool) or stamp <= 0:
-            raise ApiError("Kafka command has no trustworthy timestamp; it will not be executed.")
-        validate_command_age(payload, now=time.time(), max_age_seconds=settings.command_max_age_seconds, kafka_timestamp_ms=stamp)
+        issued_at = None
+        try:
+            if not isinstance(stamp, (int, float)) or isinstance(stamp, bool) or stamp <= 0:
+                raise ApiError("Kafka command has no trustworthy timestamp; it will not be executed.")
+            validate_command_age(payload, now=time.time(), max_age_seconds=settings.command_max_age_seconds, kafka_timestamp_ms=stamp)
+        except ApiError as exc:
+            if type(stamp) in (int, float) and 0 < stamp <= time.time() * 1000:
+                issued_at = stamp / 1000
+            executor.reject_before_execution(command, str(exc), issued_at)
+            raise
         with latency.span("command_execution", "execute", payload):
             executor.execute(command)
     except ApiError as exc:

@@ -188,15 +188,13 @@ cancellation handling still take time. Disabled, duplicate and blocked commands
 do not submit. The FOK cancellation deadline starts at actual dispatch after
 preflight. Status snapshots and startup logs expose the timing values.
 
-The API reserves the configured `order-status` topic for broker order snapshots.
-Command results stay local: the command journal retains execution outcomes and
-reasons, and logs record result statuses and command IDs, including validation
-failures before journal entry. Locally rejected, disabled, duplicate, blocked,
-and no-action commands do not produce Kafka order statuses. Submission and
-cancellation acknowledgements or uncertain outcomes also stay local; the broker
-order reads below establish the published state. Broker acknowledgement does not
-prove a fill or successful cancellation. The legacy `kafka.publish_order_status`
-switch does not disable API broker snapshots.
+The API publishes broker order snapshots and definitive submission refusals to
+`order-status`. For a valid order refused without a broker ticket, the journal
+supplies the command ID, original terms, reason and timestamps. The publisher
+sends a zero-fill `REJECTED` under a stable `local-rejection:` ID and records
+delivery after the Kafka acknowledgment. This works across restarts and broker
+read outages. Fills and completed cancellations require broker order evidence.
+Duplicate commands and uncertain submissions retain their original journal state.
 
 Every holdings query also triggers a read of today's orders on the same
 background publisher, for startup/periodic, submission, cancellation and

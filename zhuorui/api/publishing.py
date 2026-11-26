@@ -1,7 +1,10 @@
 """Independent holdings and order publisher; reads never delay FOK cancel."""
 from zhuorui.api import latency
 import json
+import hashlib
 import heapq
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -165,6 +168,42 @@ class HoldingsPublisher:
             if holdings_attempted and not self._orders_in_scheduler:
                 self.publish_orders(reason)
 
+    def _publish_refusals(self):
+        """Each immutable command refusal is its own durable outbox record."""
+        from .session import binding
+        path = getattr(self.settings, "journal_file", None)
+        if path is None or not Path(path).is_file():
+            return
+        route = binding(self.config)
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True, timeout=10)) as db:
+            bound = db.execute("SELECT value FROM metadata WHERE key='binding'").fetchone()
+            if not bound or json.loads(bound[0]) != route:
+                raise ApiError("Command journal belongs to another account.")
+            rows = db.execute("""SELECT id,payload,created,updated,message FROM commands WHERE
+                refusal_reported=0 AND reference IS NULL AND state IN ('rejected','disabled','blocked')
+                AND json_extract(payload,'$.order_type') IN ('market','limit','fok')
+                ORDER BY created LIMIT 50""").fetchall()
+            for cid, raw, created, updated, message in rows:
+                order = json.loads(raw, parse_float=Decimal)
+                oid = 'local-rejection:' + hashlib.sha256((route['account_id'] + '\0' + cid).encode()).hexdigest()
+                event = dict(schema_version=1, sequence=1, account_id=route['account_id'],
+                    account_num_id=route['account_num_id'], order_id=oid, command_id=cid,
+                    created_at=datetime.fromtimestamp(created, timezone.utc).isoformat(),
+                    updated_at=datetime.fromtimestamp(max(created, updated), timezone.utc).isoformat(),
+                    symbol=order['symbol'], side=order['side'].upper(), status='REJECTED',
+                    order_type='MARKET' if order['order_type']=='market' else 'LIMIT',
+                    quantity=order['quantity'], filled_quantity=0, average_fill_price=None,
+                    message=(message or 'Order was refused without a broker ticket')[:2000])
+                if event['order_type']=='LIMIT':
+                    event['limit_price'] = order['limit_price']
+                if event['quantity'] is None:
+                    event['notional'] = order['notional_usd']
+                self.producer.send(self.settings.order_status_topic, event,
+                                   key=canonical([route['account_id'], oid])).get(timeout=10)
+                with db:
+                    db.execute("UPDATE commands SET refusal_reported=1 WHERE id=?", (cid,))
+                self.orders_published += 1
+
     def publish_orders(self, reason):
         """Publish all orders created today in Eastern time, including terminal ones.
 
@@ -179,6 +218,11 @@ class HoldingsPublisher:
         from .session import binding
 
         start, client, stage = self.now(), None, "session"
+        try:
+            self._publish_refusals()
+        except Exception as exc:
+            log_event("api.publisher", "Command refusal delivery deferred; durable record retained.",
+                      level="ERROR", error=exc)
         try:
             client = self.client_provider()
             sweep_ms = int(self.wall() * 1000)

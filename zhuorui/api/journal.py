@@ -31,10 +31,14 @@ class CommandJournal:
             raise ApiError("Command journal belongs to another configured account; use a separate journal file.")
         if "execution" not in {row[1] for row in self.db.execute("PRAGMA table_info(commands)")}:
             self.db.execute("ALTER TABLE commands ADD COLUMN execution TEXT")
+        if "refusal_reported" not in {row[1] for row in self.db.execute("PRAGMA table_info(commands)")}:
+            self.db.execute("ALTER TABLE commands ADD COLUMN refusal_reported INTEGER NOT NULL DEFAULT 0")
+        self.db.execute("""CREATE INDEX IF NOT EXISTS pending_refusals ON commands(created)
+            WHERE refusal_reported=0 AND reference IS NULL AND state IN ('rejected','disabled','blocked')""")
         self.db.execute("INSERT OR IGNORE INTO metadata VALUES ('binding',?)", (encoded,))
         self.db.commit()
 
-    def claim(self, command_id, payload, *, semantic_digest=None):
+    def claim(self, command_id, payload, *, semantic_digest=None, refusal=None, issued_at=None):
         encoded = canonical(payload).decode()
         digest = semantic_digest or hashlib.sha256(encoded.encode()).hexdigest()
         now = time.time()
@@ -44,8 +48,9 @@ class CommandJournal:
                 if old["digest"] != digest:
                     raise ApiError("Command ID was reused with different order details; refusing it.")
                 return False
-            self.db.execute("INSERT INTO commands(id,digest,payload,state,created,updated) VALUES (?,?,?,'received',?,?)",
-                            (command_id, digest, encoded, now, now))
+            self.db.execute("INSERT INTO commands(id,digest,payload,state,created,updated,message) VALUES (?,?,?,?,?,?,?)",
+                            (command_id, digest, encoded, "rejected" if refusal else "received",
+                             min(now, issued_at) if issued_at is not None else now, now, refusal))
         return True
 
     def update(self, command_id, state, *, reference=None, cancel_due=None, cancel_state=None, message=None, execution=None):

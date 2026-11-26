@@ -135,6 +135,14 @@ class ApiRecordReplayTests(unittest.TestCase):
         self.assertEqual(self.emit.call_args.args[1], "duplicate")
         self.assertEqual(self.journal.get("producer-id")["state"], "submitted")
 
+    def test_expired_sessionless_order_is_terminal_even_after_fresh_redelivery(self):
+        stale = record()
+        stale.timestamp = int((NOW-600)*1000)
+        self.handle(stale)
+        self.assertEqual(self.journal.get("producer-id")["state"], "rejected")
+        self.handle(record())
+        self.client.submit_order.assert_not_called()
+
     def test_unknown_submission_pauses_following_commands_and_redelivery(self):
         self.client.submit_order.side_effect = OrderOutcomeUnknown("synthetic timeout")
         self.handle(record())

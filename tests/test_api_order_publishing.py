@@ -73,6 +73,36 @@ class OrderPublishingTests(unittest.TestCase):
         match = next(call.args[1] for call in self.events() if call.args[1]["order_id"]==row["orderTxnReference"])
         self.assertEqual(match["command_id"],"origin")
 
+    def test_no_ticket_refusals_survive_outage_and_do_not_depend_on_broker_reads(self):
+        from zhuorui.api.journal import CommandJournal
+        from zhuorui.api.session import binding
+        journal = CommandJournal(self.settings.journal_file, binding(self.config))
+        payload = {"order_type":"limit","symbol":"DEMO","side":"buy","quantity":10,"limit_price":1.98}
+        for state in ("rejected","disabled","blocked","unknown","dispatching"):
+            journal.claim(state, payload)
+            journal.update(state,state,message="reason")
+        journal.claim("with-ticket",payload)
+        journal.update("with-ticket","rejected",reference="broker-ticket")
+        journal.claim("cancel",{"order_reference":"existing"})
+        journal.update("cancel","rejected")
+        journal.close()
+        self.client.query.side_effect = ApiError("broker offline")
+        self.producer.send.return_value.get.side_effect = TimeoutError("Kafka offline")
+        self.publisher.publish_orders("test")
+        first = self.events()[0].args[1]
+        self.publisher.close()
+        self.publisher = self.make_publisher()
+        self.producer.reset_mock()
+        self.producer.send.return_value.get.side_effect = None
+        self.publisher.publish_orders("test")
+        replies = [call.args[1] for call in self.events()]
+        self.assertEqual({r["command_id"] for r in replies}, {"disabled","rejected","blocked"})
+        self.assertIn(first,replies)
+        self.assertTrue(all(r["status"]=="REJECTED" and r["filled_quantity"]==0 for r in replies))
+        self.publisher.publish_orders("test")
+        self.assertEqual(len(self.events()),3)
+        self.publisher.close()
+
     def test_every_refresh_queries_and_publishes_full_order_state(self):
         for reason in ("periodic", "order_submission", "order_cancellation", "login_recovery"):
             self.publisher.publish(reason)
