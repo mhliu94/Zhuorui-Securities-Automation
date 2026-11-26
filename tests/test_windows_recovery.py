@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from zhuorui.monitor.recovery import recovery_status
@@ -60,7 +61,8 @@ function Invoke-RecoveryLaunch { Add-Content (Join-Path $Project 'launches') 'la
         self.assertEqual(self.status()["restart_count"], 1)
         self.run_ps(stubs + "Invoke-RecoveryTick $Project ([datetime]'2026-09-21T00:01:00Z')")
         self.assertEqual(self.status()["failures"], 2)
-        self.assertIn("00:03:00", self.status()["next_attempt_at"])
+        self.assertEqual(datetime.fromisoformat(self.status()["next_attempt_at"]),
+                         datetime(2026, 9, 21, 0, 3, tzinfo=timezone.utc))
         self.assertEqual((self.root / "launches").read_text().splitlines(), ["launch", "launch"])
 
     def test_backoff_caps_at_five_minutes(self):
@@ -70,7 +72,8 @@ function Invoke-RecoveryLaunch { throw 'synthetic failure' }
 foreach ($Minute in @(0,1,3,7,12,17)) { Invoke-RecoveryTick $Project (([datetime]'2026-09-21T00:00:00Z').AddMinutes($Minute)) }
 ''')
         self.assertEqual(self.status()["restart_count"], 6)
-        self.assertIn("00:22:00", self.status()["next_attempt_at"])
+        self.assertEqual(datetime.fromisoformat(self.status()["next_attempt_at"]),
+                         datetime(2026, 9, 21, 0, 22, tzinfo=timezone.utc))
 
     def test_intentional_stop_persists_across_watchdog_runs_and_resume(self):
         self.run_ps(r'''
