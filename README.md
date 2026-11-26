@@ -267,3 +267,11 @@ timestamps retain their original precision. Pickup comparisons across hosts
 include any difference between their clocks.
 
 Live reporting bootstraps the US trading date once and then requests incremental discovery windows. It uses the broker reference and original creation time to resolve missing working orders and exact cancellation requests. The broker's current-day list also discovers orders entered outside the listener.
+
+### Order discovery during bursts
+
+The background publisher checks today's orders and follows tracked tickets on its fast poll.
+Historical discovery combines consecutive creation windows into five-second sweeps. A
+successful sweep advances the watermark. A failed sweep retains the previous starting
+point, and a trading-date change starts a new full-day scan. Explicit refreshes can bring
+a sweep forward.

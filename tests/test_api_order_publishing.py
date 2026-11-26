@@ -137,6 +137,19 @@ class OrderPublishingTests(unittest.TestCase):
         self.publisher.publish("periodic")
         self.assertEqual(self.client.query_order_detail.call_count, 1)
 
+    def test_fast_poll_batches_history_without_skipping_the_watermark(self):
+        self.client.query.side_effect = lambda name: {"code":"000000","data":[]}
+        self.client.query_orders_for_date.side_effect = None
+        self.client.query_orders_for_date.return_value = {"code":"000000","data":[]}
+        self.client.query_orders_in_window.return_value = {"code":"000000","data":[]}
+        day = int(NOW.timestamp()*1000)
+        for second in range(7):
+            self.publisher.wall = lambda second=second: NOW.timestamp()+second
+            self.publisher.publish_orders("order_poll")
+        self.client.query_orders_for_date.assert_called_once()
+        self.client.query_orders_in_window.assert_called_once_with(day, day+5000)
+        self.assertEqual(self.client.query.call_count,7)
+
     def test_empty_success_has_no_order_message_or_sequence_file(self):
         self.client.query.side_effect = lambda name: {"code": "000000"}
         self.client.query_orders_for_date.side_effect = None

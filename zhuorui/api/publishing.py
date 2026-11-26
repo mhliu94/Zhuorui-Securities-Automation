@@ -228,9 +228,13 @@ class HoldingsPublisher:
             sweep_ms = int(self.wall() * 1000)
             day = datetime.fromtimestamp(sweep_ms / 1000, NEW_YORK).date()
             stage = "order_history_query"
-            if self.history_cursor is None or self.history_cursor[0] != day or sweep_ms < self.history_cursor[1]:
+            reset_history = self.history_cursor is None or self.history_cursor[0] != day or sweep_ms < self.history_cursor[1]
+            # Current and known tickets stay on the fast poll. Batch the historical
+            # discovery window without advancing its watermark on skipped/failed sweeps.
+            sweep_history = reset_history or reason != "order_poll" or sweep_ms - self.history_cursor[1] >= 5000
+            if reset_history:
                 history = order_rows(client.query_orders_for_date(day))
-            elif sweep_ms > self.history_cursor[1]:
+            elif sweep_history and sweep_ms > self.history_cursor[1]:
                 history = order_rows(client.query_orders_in_window(self.history_cursor[1], sweep_ms))
             else:
                 history = []
@@ -349,7 +353,8 @@ class HoldingsPublisher:
                       retried_prior_orders=len(events) - len(snapshots),
                       recovered_after_failures=self.order_failures, total_seconds=round(self.now() - start, 3))
             self.order_failures = 0
-            self.history_cursor = (day, sweep_ms)
+            if sweep_history:
+                self.history_cursor = (day, sweep_ms)
         except Exception as exc:
             self.order_failures += 1
             log_event("api.publisher", "Order query/publication failed.", level="ERROR", error=exc,
