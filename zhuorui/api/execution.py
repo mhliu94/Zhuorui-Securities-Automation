@@ -1,5 +1,7 @@
 """Command execution and one-second cancellation, independent of Kafka/Android."""
 from dataclasses import asdict
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import datetime
 from decimal import Decimal, ROUND_FLOOR
 import time
@@ -60,8 +62,12 @@ class CommandExecutor:
         self.trade_authorizer = TradeAuthorizer(config or {})
 
     def preflight(self, client):
-        account = client.query("account")
-        auth = client.query("trade-auth")
+        # Both observations must belong to this same immutable session client.
+        # Unlocks and order writes remain on the command thread after both reads.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="zhuorui-preflight") as reads:
+            auth_read = reads.submit(copy_context().run, client.query, "trade-auth")
+            account = client.query("account")
+            auth = auth_read.result()
         self.trade_authorizer.ensure(client, account, auth)
 
     def _report_session_error(self, error, client):

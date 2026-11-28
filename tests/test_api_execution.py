@@ -167,7 +167,7 @@ class ExecutionTests(unittest.TestCase):
             return 3
         self.client.quantity_for_notional = quantity
         self.executor.execute(command)
-        self.assertEqual(self.timeline[0], ("query", 100, "account"))
+        self.assertCountEqual(self.timeline[:2], [("query", 100, "account"), ("query", 100, "trade-auth")])
         self.assertEqual(self.clock.sleeps, [])
         self.assertEqual(self.client.calls[0][1], 100)
 
