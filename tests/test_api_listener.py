@@ -154,7 +154,7 @@ class ApiRecordReplayTests(unittest.TestCase):
         self.assertEqual(self.journal.get("producer-id")["state"], "unknown")
         self.assertEqual(self.journal.get("next-producer-id")["state"], "blocked")
         self.assertEqual(self.emit.call_args.args[1], "blocked")
-        self.holdings.request.assert_called_once_with("order_submission", delay_seconds=0)
+        self.holdings.request.assert_called_once_with("order_submission")
 
     def test_same_id_with_changed_economics_is_rejected_without_resubmission(self):
         self.handle(record())
@@ -340,7 +340,7 @@ class ApiListenerLifecycleTests(unittest.TestCase):
         self.assertEqual(self.at_commit, ["submitted"])
         self.client.submit_order.assert_called_once()
         self.producer.send.assert_not_called()
-        self.publisher.request.assert_called_once_with("order_submission", delay_seconds=0)
+        self.publisher.request.assert_called_once_with("order_submission")
         self.consumer.close.assert_called_once_with(autocommit=False, timeout_ms=10000)
         self.publisher.start.assert_called_once()
         self.publisher.close.assert_called_once()

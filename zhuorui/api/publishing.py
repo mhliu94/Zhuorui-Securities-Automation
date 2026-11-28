@@ -96,22 +96,40 @@ class HoldingsPublisher:
         self.order_failures = 0
         self.order_journal = None
         self.history_cursor = None
-        from .account_delta import AccountDeltaPublisher, OrderChanges
+        from .account_delta import AccountDeltaPublisher
         self._account_deltas = AccountDeltaPublisher()
-        self._order_changes = OrderChanges()
-        self._refresh_until = 0.0
+        from .holdings_timer import HoldingsTimer, PositionProjection
+        self.positions = PositionProjection(self._send_position)
+        self._delivery = threading.local()
+        self.timer = HoldingsTimer(lambda: self.publish("periodic"), getattr(settings, "holdings_interval_seconds", 30),
+                                   self._timer_failed)
         self._orders_in_scheduler = False
 
-    def start(self):
-        self.thread.start()
+    def _timer_failed(self, error):
+        log_event("api.publisher", "Publisher worker exited unexpectedly.", level="ERROR", error=error)
+        self.timer.stop.set()
+        self.requests.put(None)
 
-    def request(self, reason="order_submission", *, delay_seconds=0):
-        # Record the deadline at request time, not when a busy worker reads it.
-        # Every request is retained; a later immediate refresh can pass it.
-        self.requests.put((self.now() + delay_seconds, reason))
+    def _send_position(self, snapshot, full):
+        def deliver(event):
+            self._delivery.stage = "kafka_send"
+            future = self.producer.send(self.settings.holdings_topic, event, key=event["account_id"].encode("utf8"))
+            self._delivery.stage = "kafka_ack"
+            return future.get(timeout=10)
+        return self._account_deltas.publish(snapshot, deliver, force=full, automatic_checkpoint=False)
+
+    def start(self):
+        self._orders_in_scheduler = True
+        self.thread.start()
+        self.timer.start()
+
+    def request(self, reason="order_update", *, delay_seconds=0):
+        # Wake order discovery. Holdings are exclusively timer-driven.
+        self.requests.put(reason)
 
     def publish(self, reason):
         from .snapshot import account_snapshot
+        token = self.positions.begin()
         start = self.now()
         client = None
         holdings_attempted = False
@@ -132,14 +150,7 @@ class HoldingsPublisher:
             elapsed = self.now() - start
             log_event("api.publisher", f"Holdings query completed in {elapsed:.3f} seconds.")
             stage = "kafka_send"
-            def deliver(event):
-                nonlocal stage
-                stage = "kafka_send"
-                future = self.producer.send(self.settings.holdings_topic, event,
-                    key=snapshot["account_id"].encode("utf8"))
-                stage = "kafka_ack"
-                return future.get(timeout=10)
-            self._account_deltas.publish(snapshot, deliver)
+            self.positions.checkpoint(token, snapshot)
             self.published += 1
             stage = "record_success"
             values = dict(last_holdings_publish=utc_now(), holdings_publish_count=self.published,
@@ -155,7 +166,8 @@ class HoldingsPublisher:
         except Exception as exc:
             self.failures += 1
             log_event("api.publisher", "Account publication failed.", level="ERROR", error=exc,
-                      stage=stage, reason=reason, consecutive_failures=self.failures,
+                      stage=getattr(self._delivery, "stage", stage) if stage=="kafka_send" else stage,
+                      reason=reason, consecutive_failures=self.failures,
                       elapsed_seconds=round(self.now() - start, 3))
             message = str(exc) if isinstance(exc, ApiError) else "Holdings query/publication failed; check the broker session and Kafka connection."
             if hasattr(self.client_provider, "report_error"):
@@ -308,9 +320,10 @@ class HoldingsPublisher:
                             "AND upper(json_extract(payload,'$.side'))=?", (snapshot["order_id"], snapshot["symbol"], snapshot["side"])).fetchall()
                         if len(matches) == 1:
                             snapshot["command_id"] = matches[0][0]
-            if self._order_changes.observe(snapshots):
-                self._refresh_until = self.now() + 10
-                self.request('order_change')
+            try:
+                self.positions.observe(snapshots)
+            except Exception as exc:
+                log_event("api.publisher", "Position delta delivery deferred.", level="ERROR", error=exc)
             stage = "order_journal"
             path = getattr(self.settings, "order_snapshot_journal_file", None)
             if self.order_journal is None and (snapshots or path is not None and Path(path).exists()):
@@ -374,45 +387,18 @@ class HoldingsPublisher:
 
     def _run(self):
         self._orders_in_scheduler = True
-        due = order_due = delta_due = self.now()
-        pending, sequence, stopping = [], 0, False
         while True:
-            current = self.now()
-            if not stopping and order_due <= current:
-                started = self.now()
-                self.publish_orders('order_poll')
-                order_due = max(started + 1.0, self.now() + .01)
-            current = self.now()
-            if not stopping and due <= current:
-                self.publish('periodic')
-                due = self.now() + min(30, self.settings.holdings_interval_seconds)
-                delta_due = self.now() + 1
-            elif not stopping and current < self._refresh_until and delta_due <= current:
-                self.publish('fill_settlement')
-                delta_due = self.now() + 1
-            if pending and pending[0][0] <= self.now():
-                _, _, reason = heapq.heappop(pending)
-                self.publish(reason)
-                delta_due = self.now() + 1
-                continue
-            if stopping and not pending:
-                return
-            wake_at = min(due if not stopping else float('inf'),
-                          order_due if not stopping else float('inf'),
-                          delta_due if not stopping and self.now() < self._refresh_until else float('inf'),
-                          pending[0][0] if pending else float('inf'))
+            tick = self.now()
+            self.publish_orders("order_poll")
             try:
-                request = self.requests.get(timeout=max(0, wake_at - self.now()))
+                wake = self.requests.get(timeout=max(0.01, tick + 1 - self.now()))
             except queue.Empty:
                 continue
-            if request is None:
-                stopping = True
-            else:
-                ready_at, reason = request
-                heapq.heappush(pending, (ready_at, sequence, reason))
-                sequence += 1
+            if wake is None:
+                return
 
     def close(self):
+        self.timer.close()
         if self.thread.ident is not None:
             self.requests.put(None)
             self.thread.join(timeout=45)
@@ -421,8 +407,3 @@ class HoldingsPublisher:
         if self.order_journal is not None:
             self.order_journal.close()
             self.order_journal = None
-        from .account_delta import AccountDeltaPublisher, OrderChanges
-        self._account_deltas = AccountDeltaPublisher()
-        self._order_changes = OrderChanges()
-        self._refresh_until = 0.0
-        self._orders_in_scheduler = False

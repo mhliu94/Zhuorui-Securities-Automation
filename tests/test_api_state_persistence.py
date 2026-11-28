@@ -161,9 +161,8 @@ class HoldingsStateFailureTests(unittest.TestCase):
             if self.publisher.published >= 3:
                 completed.set()
         self.publisher.publish = publish
-        # Startup plus two queued refreshes exercise three failed state writes.
-        self.publisher.request("order_cancellation")
-        self.publisher.request("order_cancellation")
+        # Three independent timer ticks exercise failed state writes.
+        self.publisher.timer.interval = .05
         with patch.object(Path, "replace", side_effect=PermissionError()):
             self.publisher.start()
             try:
@@ -172,7 +171,7 @@ class HoldingsStateFailureTests(unittest.TestCase):
                 self.assertEqual(self.publisher.published, 3)
                 self.assertEqual(self.state.values["holdings_publish_count"], 3)
                 self.assertIsNone(self.state.values["last_error"])
-                self.assertEqual(self.producer.send.call_count, 1)
+                self.assertEqual(self.producer.send.call_count, 3)
             finally:
                 self.publisher.close()
         self.assertTrue(self.state.update(running=False))

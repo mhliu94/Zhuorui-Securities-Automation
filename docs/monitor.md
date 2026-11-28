@@ -33,7 +33,7 @@ It shows:
 - Windows CPU/memory and three separate emulator readings: Android memory pressure, ADB health, and Android response time; overall API resource health uses Windows readings;
 - controls to start, stop, or restart the API listener, plus separate manual emulator start/stop controls.
 
-**Start API** launches `zhuorui_api.py listen` using `.venv-api\Scripts\python.exe`, or `api.python_executable` when configured. It consumes Kafka commands and publishes holdings on startup, every 30 seconds, and immediately after each new order submission. Monitor checks remain every 60 seconds; the holdings schedule runs independently.
+**Start API** launches `zhuorui_api.py listen` using `.venv-api\Scripts\python.exe`, or `api.python_executable` when configured. It consumes Kafka commands and publishes holdings on startup and every 30 seconds, with position deltas from order fills. Monitor checks remain every 60 seconds; the holdings schedule runs independently.
 
 **Stop API** asks the listener to finish active work, including timed cancellation and queued holdings publications. **Restart API** waits for that stop to succeed before starting a new listener. Neither control restarts the emulator. If stopping takes more than 30 seconds, the dashboard reports that work is still finishing; the stop request remains active and the process is not force-killed. Check status again before starting it.
 

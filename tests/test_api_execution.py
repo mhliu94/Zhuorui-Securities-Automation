@@ -375,7 +375,7 @@ class ExecutionTests(unittest.TestCase):
         finally:
             release.set()
             publisher.close()
-        self.assertEqual(reasons, ["periodic", "order_submission", "order_cancellation"])
+        self.assertEqual(reasons, ["periodic"])
 
 
 class VirtualQueue(queue.Queue):
@@ -400,61 +400,17 @@ class VirtualQueue(queue.Queue):
 
 
 class PublishingScheduleTests(unittest.TestCase):
-    def run_schedule(self, events):
-        clock = Clock([])
-        publisher = HoldingsPublisher({}, SimpleNamespace(holdings_interval_seconds=30),
-                                      None, None, None, now=clock.now)
-        publications = []
-        def publish(reason):
-            publications.append((reason, clock.now()))
-        publisher.publish = publish
-        publisher.publish_orders = lambda reason: None
-        actions = []
-        for arrival, reason, delay in events:
-            action = (lambda: publisher.requests.put(None)) if reason is None else (
-                lambda reason=reason, delay=delay: publisher.request(reason, delay_seconds=delay))
-            actions.append((arrival, action))
-        publisher.requests = VirtualQueue(clock, actions)
-        publisher._run()
-        return publications
-
-    def test_periodic_every_thirty_seconds_and_immediate_requests_do_not_reset_schedule(self):
-        publications = self.run_schedule([(105, "login_recovery", 0), (131, None, 0)])
-        self.assertEqual(publications, [("periodic", 100), ("login_recovery", 105), ("periodic", 130)])
-
-    def test_post_submission_refresh_is_immediate_without_shifting_periodic(self):
-        publications = self.run_schedule([(105, "order_submission", 0), (131, None, 0)])
-        self.assertEqual(publications, [("periodic", 100), ("order_submission", 105), ("periodic", 130)])
-
-    def test_pending_refresh_does_not_delay_periodic_or_immediate_cancellation(self):
-        publications = self.run_schedule([(129, "order_submission", 2),
-                                          (129.5, "order_cancellation", 0), (132, None, 0)])
-        self.assertEqual(publications, [("periodic", 100), ("order_cancellation", 129.5),
-                                        ("periodic", 130), ("order_submission", 131)])
-
-    def test_burst_retains_every_request_including_equal_deadlines(self):
-        publications = self.run_schedule([(105, "order_submission", 0),
-                                          (105, "order_submission", 0),
-                                          (106, "order_submission", 0), (109, None, 0)])
-        self.assertEqual(publications, [("periodic", 100), ("order_submission", 105),
-                                        ("order_submission", 105), ("order_submission", 106)])
-
-    def test_busy_worker_does_not_add_another_delay_when_it_reads_request(self):
-        clock = Clock([])
-        publisher = HoldingsPublisher({}, SimpleNamespace(holdings_interval_seconds=30),
-                                      None, None, None, now=clock.now)
-        publications = []
-        publisher.publish = lambda reason: publications.append((reason, clock.now()))
-        publisher.publish_orders = lambda reason: None
-        publisher.request("order_submission")
-        clock.value = 110  # Worker was occupied past the request's deadline.
+    def test_submissions_cancellations_and_login_only_wake_order_discovery(self):
+        publisher=HoldingsPublisher({}, SimpleNamespace(holdings_interval_seconds=30), None, None, None)
+        publisher.publish=Mock()
+        publisher.publish_orders=Mock()
+        for reason in ("order_submission","order_cancellation","login_recovery"):
+            publisher.request(reason)
         publisher.requests.put(None)
         publisher._run()
-        self.assertEqual(publications, [("periodic", 110), ("order_submission", 110)])
-
-    def test_close_drains_delayed_refresh_at_its_deadline(self):
-        publications = self.run_schedule([(105, "order_submission", 2), (106, None, 0)])
-        self.assertEqual(publications, [("periodic", 100), ("order_submission", 107)])
+        self.assertEqual(publisher.publish_orders.call_count,4)
+        publisher.publish.assert_not_called()
+        self.assertEqual(publisher.timer.interval,30)
 
 
 if __name__ == "__main__":
