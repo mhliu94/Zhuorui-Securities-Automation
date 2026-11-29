@@ -336,7 +336,8 @@ class HoldingsPublisher:
                                     and snapshot["status"] in {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}):
                                 from .orders import plan_order
                                 original = json.loads(matches[0][1], parse_float=Decimal)
-                                if original.get("quantity") != snapshot["quantity"] or original.get("limit_price") is None:
+                                if (snapshot.get("order_type") != "LIMIT" or snapshot.get("limit_price") is None
+                                        or original.get("quantity") != snapshot["quantity"] or original.get("limit_price") is None):
                                     continue
                                 expected = plan_order(original["symbol"], original["side"], original["quantity"],
                                                       "limit", price=original["limit_price"], allow_pre_post=False)
