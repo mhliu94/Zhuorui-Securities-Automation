@@ -89,8 +89,10 @@ class CommandJournal:
             return self.db.execute("""UPDATE commands SET cancel_state='dispatching',updated=?
                 WHERE id=? AND reference=? AND cancel_state='pending'""", (time.time(),command_id,reference)).rowcount == 1
 
+    UNRESOLVED = "state IN ('dispatching','unknown') OR cancel_state IN ('dispatching','unknown')"
+
     def unresolved(self):
-        return [dict(row) for row in self.db.execute("SELECT * FROM commands WHERE state IN ('dispatching','unknown')")]
+        return [dict(row) for row in self.db.execute("SELECT * FROM commands WHERE " + self.UNRESOLVED)]
 
     def pending_cancellations(self):
         return [dict(row) for row in self.db.execute("""SELECT * FROM commands WHERE state='submitted'

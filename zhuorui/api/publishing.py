@@ -127,6 +127,18 @@ class HoldingsPublisher:
         # Wake order discovery. Holdings are exclusively timer-driven.
         self.requests.put(reason)
 
+    def _effective_enabled(self):
+        if not self.settings.live_orders_enabled:
+            return False
+        from .journal import CommandJournal
+        path = getattr(self.settings, "journal_file", None)
+        if path is None:
+            return True
+        if not Path(path).is_file():
+            return False
+        with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
+            return db.execute("SELECT 1 FROM commands WHERE " + CommandJournal.UNRESOLVED + " LIMIT 1").fetchone() is None
+
     def publish(self, reason):
         from .snapshot import account_snapshot
         token = self.positions.begin()
@@ -146,7 +158,7 @@ class HoldingsPublisher:
             holdings = client.query("holdings")
             stage = "snapshot"
             snapshot = account_snapshot(self.config, holdings, cash, account)
-            snapshot["trading_enabled"] = self.settings.live_orders_enabled
+            snapshot["trading_enabled"] = self._effective_enabled()
             elapsed = self.now() - start
             log_event("api.publisher", f"Holdings query completed in {elapsed:.3f} seconds.")
             stage = "kafka_send"
@@ -309,17 +321,30 @@ class HoldingsPublisher:
             if snapshots and journal and Path(journal).is_file():
                 import sqlite3
                 from contextlib import closing
-                with closing(sqlite3.connect(Path(journal).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                with closing(sqlite3.connect(Path(journal).resolve().as_uri() + "?mode=rw", uri=True)) as db, db:
                     expected = db.execute("SELECT value FROM metadata WHERE key='binding'").fetchone()
                     if not expected or json.loads(expected[0]) != binding(self.config):
                         raise ApiError("Command journal belongs to another account.")
                     for snapshot in snapshots:
-                        matches = db.execute("SELECT id FROM commands WHERE reference=? "
+                        matches = db.execute("SELECT id,payload,cancel_state FROM commands WHERE reference=? "
                             "AND json_extract(payload,'$.order_type') IN ('market','limit','fok') "
                             "AND upper(json_extract(payload,'$.symbol'))=? "
                             "AND upper(json_extract(payload,'$.side'))=?", (snapshot["order_id"], snapshot["symbol"], snapshot["side"])).fetchall()
                         if len(matches) == 1:
                             snapshot["command_id"] = matches[0][0]
+                            if (matches[0][2] in {"dispatching", "unknown"}
+                                    and snapshot["status"] in {"FILLED", "CANCELED", "REJECTED", "EXPIRED"}):
+                                from .orders import plan_order
+                                original = json.loads(matches[0][1], parse_float=Decimal)
+                                if original.get("quantity") != snapshot["quantity"] or original.get("limit_price") is None:
+                                    continue
+                                expected = plan_order(original["symbol"], original["side"], original["quantity"],
+                                                      "limit", price=original["limit_price"], allow_pre_post=False)
+                                if expected["unsigned_body"]["entrustPrice"] != Decimal(str(snapshot.get("limit_price"))):
+                                    continue
+                                db.execute("""UPDATE commands SET state='reconciled',cancel_state='reconciled'
+                                    WHERE id=? AND reference=? AND cancel_state IN ('dispatching','unknown')
+                                    """, (matches[0][0], snapshot["order_id"]))
             try:
                 self.positions.observe(snapshots)
             except Exception as exc:

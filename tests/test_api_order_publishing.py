@@ -73,6 +73,24 @@ class OrderPublishingTests(unittest.TestCase):
         match = next(call.args[1] for call in self.events() if call.args[1]["order_id"]==row["orderTxnReference"])
         self.assertEqual(match["command_id"],"origin")
 
+    def test_ambiguous_cancel_keeps_account_held_until_matching_terminal(self):
+        from zhuorui.api.journal import CommandJournal
+        from zhuorui.api.session import binding
+        journal = CommandJournal(self.settings.journal_file, binding(self.config))
+        self.addCleanup(journal.close)
+        payload = {"order_type":"fok", "symbol":"DEMO", "side":"buy", "quantity":10, "limit_price":"12.241"}
+        journal.claim("ioc", payload)
+        journal.update("ioc", "submitted", reference="broker-order", cancel_state="unknown")
+        self.publisher.publish("periodic")
+        self.assertEqual([r["id"] for r in journal.unresolved()], ["ioc"])
+        self.current[0].update(entrustStatus="6", entrustAmount=9)
+        self.publisher.publish("periodic")
+        self.assertEqual([r["id"] for r in journal.unresolved()], ["ioc"])
+        self.current[0].update(entrustAmount=10)
+        self.publisher.publish("periodic")
+        self.assertEqual(journal.unresolved(), [])
+        self.assertEqual(journal.get("ioc")["cancel_state"], "reconciled")
+
     def test_no_ticket_refusals_survive_outage_and_do_not_depend_on_broker_reads(self):
         from zhuorui.api.journal import CommandJournal
         from zhuorui.api.session import binding
