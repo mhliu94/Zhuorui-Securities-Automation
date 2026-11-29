@@ -3,6 +3,7 @@ from dataclasses import asdict
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from datetime import datetime
+import json
 from decimal import Decimal, ROUND_FLOOR
 import time
 
@@ -127,11 +128,10 @@ class CommandExecutor:
                 command.symbol, command.side, quantity, command.notional_usd)
         plan_order(command.symbol, command.side, quantity, kind, price=price,
                    allow_pre_post=allow_pre_post, cancel_after=self.api_settings.cancel_after_seconds)
-        cancel_due = self.wall() + self.api_settings.cancel_after_seconds if kind == "timed-cancel" else None
-        self.journal.update(command.command_id, "dispatching", cancel_due=cancel_due, execution=details)
+        self.journal.update(command.command_id, "dispatching", execution=details)
         if details:
             log_event("api.commands", "Market order prepared.", command_id=command.command_id, **details)
-        started = self.now()
+        deadline = None
         outcome = None
         try:
             response = client.submit_order(command.symbol, command.side, quantity, kind,
@@ -142,8 +142,12 @@ class CommandExecutor:
                 plan_cancel(reference)
             except ApiError:
                 raise OrderOutcomeUnknown("Broker acknowledged submission without a usable order reference; reconcile before another order.") from None
-            self.journal.update(command.command_id, "submitted", reference=reference,
-                                cancel_state="pending" if cancel_due else None)
+            if kind == "timed-cancel":
+                known_mono, known_at = self.now(), self.wall()
+                due = self.journal.bind_ioc_ticket(command.command_id, reference, known_at, self.api_settings.cancel_after_seconds)
+                deadline = known_mono + max(0, due - known_at)
+            else:
+                self.journal.update(command.command_id, "submitted", reference=reference)
         except (BrokerRejected, SessionError) as exc:
             self.journal.update(command.command_id, "rejected", message=str(exc))
             self._report_session_error(exc, client)
@@ -156,17 +160,18 @@ class CommandExecutor:
         if outcome:
             self.emit(command, *outcome, execution=details)
             return
-        if kind == "timed-cancel":
-            remaining = started + self.api_settings.cancel_after_seconds - self.now()
+        if deadline is not None:
+            remaining = deadline - self.now()
             if remaining > 0:
                 self.sleep(remaining)
             self.timed_cancel(client, command.command_id, reference, command=command,
-                              deadline_missed=self.now() > started + self.api_settings.cancel_after_seconds + 0.05)
+                              deadline_missed=self.now() > deadline + 0.05)
         else:
             self.emit(command, "submitted", "Broker acknowledged the order; acknowledgement does not establish a fill.", order_reference=reference, quantity=quantity, execution=details)
 
     def timed_cancel(self, client, command_id, reference, *, command=None, deadline_missed=False):
-        self.journal.update(command_id, "submitted", cancel_state="dispatching")
+        if not self.journal.claim_ioc_cancel(command_id, reference):
+            return
         try:
             client.cancel_order(reference)
             self.journal.update(command_id, "submitted", cancel_state="requested")
@@ -182,6 +187,44 @@ class CommandExecutor:
             self.holdings.request("order_cancellation")
         self.emit(command, status, message, command_id=command_id, order_reference=reference,
                   cancellation_deadline_missed=deadline_missed, native_fok=False)
+
+    def reconcile_ioc(self, command_id, reference):
+        """Bind an operator-identified exact ticket and resume only that IOC."""
+        plan_cancel(reference)
+        original = self.journal.get(command_id)
+        if not original or not self.settings.live_orders_enabled:
+            raise ApiError("A live account and an existing IOC intent are required")
+        intent = json.loads(original["payload"])
+        if intent.get("order_type") != "fok":
+            raise ApiError("The referenced command is not a timed limit order")
+        client = self.client_provider()
+        self.preflight(client)
+        matches = [r for r in order_rows(client.query("orders")) if r.get("orderTxnReference") == reference]
+        if len(matches) != 1:
+            raise ApiError("The supplied exact ticket is not unique in this account")
+        row = matches[0]
+        if (row.get("ts") != "US" or row.get("code") != intent["symbol"] or row.get("entrustProp") != "LO"
+                or row.get("entrustBs") != {"buy":"1","sell":"2"}.get(intent["side"])
+                or str(row.get("entrustStatus")) not in TERMINAL_STATES | PENDING_CANCEL_STATES | CANCELLABLE_STATES):
+            raise ApiError("Broker ticket does not match the submitted IOC")
+        try:
+            amounts_match = (Decimal(str(row.get("entrustAmount"))) == Decimal(str(intent["quantity"]))
+                             and Decimal(str(row.get("entrustPrice"))) == Decimal(str(intent["limit_price"])))
+        except ArithmeticError:
+            amounts_match = False
+        if not amounts_match:
+            raise ApiError("Broker ticket quantity or limit differs from the IOC")
+        known = self.wall()
+        due = self.journal.bind_ioc_ticket(command_id, reference, known, self.api_settings.cancel_after_seconds)
+        status = str(row["entrustStatus"])
+        if status in TERMINAL_STATES | PENDING_CANCEL_STATES:
+            self.journal.update(command_id, "submitted", cancel_state="terminal" if status in TERMINAL_STATES else "requested")
+        else:
+            remaining = due - self.wall()
+            if remaining > 0:
+                self.sleep(remaining)
+            self.timed_cancel(client, command_id, reference, deadline_missed=self.wall() > due + .05)
+        return {"order_reference":reference, "cancel_due":due, "cancel_state":self.journal.get(command_id)["cancel_state"]}
 
     def cancel_command(self, client, command):
         if not command.cancel_all and command.order_created_at:

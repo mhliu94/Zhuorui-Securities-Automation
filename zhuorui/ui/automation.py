@@ -153,7 +153,11 @@ RETRY_ANR_DIALOG_X_BAND = (0.07, 0.93)
 RETRY_CLOSE_APP_X_RATIO = 0.35
 RETRY_CLOSE_APP_Y_RATIO = 0.518
 RETRY_CLOSE_APP_SETTLE_SECONDS = 0.5
-FILL_OR_KILL_REVOKE_DELAY = 3.0
+FILL_OR_KILL_REVOKE_DELAY = 1.0
+
+
+class UncertainUiIoc(ZhuoruiAutomationError):
+    """The UI may have submitted a ticket; it must not be submitted again."""
 CANCEL_ORDER_SETTLE_SECONDS = 2.0
 MAX_CANCEL_ORDER_ATTEMPTS = 50
 ANDROID_ROBOTO_FONT = "/system/fonts/Roboto-Regular.ttf"
@@ -3125,29 +3129,43 @@ class ZhuoruiTrader:
         self.handle_confirmation_flow(password=password, dismiss_success=dismiss_success)
 
     def submit_fill_or_kill_order(self, password: Optional[str], revoke_delay: float = FILL_OR_KILL_REVOKE_DELAY) -> None:
-        self.submit_prepared_order(password=password, dismiss_success=False)
-        time.sleep(revoke_delay)
-        self.revoke_visible_order()
+        try:
+            self.submit_prepared_order(password=password, dismiss_success=False)
+            self.revoke_visible_order(revoke_delay=revoke_delay)
+        except ZhuoruiAutomationError as exc:
+            raise UncertainUiIoc("Verify the submitted IOC ticket in the broker before retrying.") from exc
 
-    def revoke_visible_order(self) -> None:
+    def revoke_visible_order(self, *, revoke_delay: float = FILL_OR_KILL_REVOKE_DELAY) -> None:
         deadline = time.monotonic() + self.wait_timeout
-        last_visible: list[str] = []
+        reference = None
+        due = None
         while time.monotonic() < deadline:
             nodes = self.current_nodes()
-            last_visible = [self.node_label(node) for node in nodes if self.node_label(node)]
-            revoke = self.find_revoke_button(nodes)
-            if revoke:
+            matches = {m.group(1) for node in nodes if (m := re.fullmatch(
+                r"(?:Order (?:ID|No\.?|Number|Reference)|Transaction Reference)\s*[:：]\s*([A-Za-z0-9_.:-]+)",
+                self.node_label(node).strip(), re.I))}
+            if self.looks_successful(nodes) and len(matches) == 1:
+                current = next(iter(matches))
+                if reference is None:
+                    reference = current
+                    due = time.monotonic() + revoke_delay
+                    deadline = max(deadline, due + self.wait_timeout)
+                if current != reference:
+                    raise UncertainUiIoc("The visible ticket changed before IOC cancellation.")
+                remaining = due - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
+                    continue
+                revoke = self.find_revoke_button(nodes)
+                if revoke is None:
+                    time.sleep(FAST_POLL)
+                    continue
                 self.adb.tap_node(revoke)
                 time.sleep(SHORT_SETTLE)
                 self.handle_revoke_confirmation()
                 return
-            if self.looks_successful(nodes):
-                self.tap_success_dialog_revoke()
-                time.sleep(SHORT_SETTLE)
-                self.handle_revoke_confirmation()
-                return
             time.sleep(FAST_POLL)
-        raise ZhuoruiAutomationError(f"Revoke button was not found after submission. Visible text: {last_visible[:16]}")
+        raise UncertainUiIoc("No cancel action on a uniquely identified IOC receipt; reconcile the submitted ticket.")
 
     def find_revoke_button(self, nodes: list[UiNode]) -> Optional[UiNode]:
         for node in nodes:
@@ -3745,6 +3763,9 @@ def normalize_order_type(payload: dict) -> str:
         "fok": "fok",
         "fill_or_kill": "fok",
         "limit_order_fok": "fok",
+        "ioc": "fok",
+        "immediate_or_cancel": "fok",
+        "limit_order_ioc": "fok",
     }
     if order_type == "delayed_market_order":
         raise ZhuoruiAutomationError("DELAYED_MARKET_ORDER is not supported by the Zhuorui listener yet.")
@@ -3754,7 +3775,7 @@ def normalize_order_type(payload: dict) -> str:
             f"Unsupported KTrader command type: {raw_order_type!r}. "
             "Supported order commands are MARKET_ORDER, LIMIT_ORDER, and LIMIT_ORDER_FOK."
         )
-    if normalized == "limit" and time_in_force in {"fok", "fill_or_kill"}:
+    if normalized == "limit" and time_in_force in {"fok", "fill_or_kill", "ioc", "immediate_or_cancel"}:
         return "fok"
     return normalized
 
@@ -3772,6 +3793,9 @@ def is_supported_order_payload(payload: dict) -> bool:
         "fok",
         "fill_or_kill",
         "limit_order_fok",
+        "ioc",
+        "immediate_or_cancel",
+        "limit_order_ioc",
         "delayed_market_order",
     }:
         return True
@@ -4048,6 +4072,8 @@ def submit_trading_command(
                     launch_if_needed=launch_if_needed if attempt == 0 else True,
                 )
             except ZhuoruiAutomationError as exc:
+                if isinstance(exc, UncertainUiIoc):
+                    raise
                 if attempt >= ORDER_RETRY_LIMIT:
                     if first_error is not None:
                         raise ZhuoruiAutomationError(

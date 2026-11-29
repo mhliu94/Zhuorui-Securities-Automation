@@ -221,6 +221,7 @@ class UnlockExecutionTests(unittest.TestCase):
     def test_market_limit_and_timed_cancel_unlock_before_single_submission(self):
         for kind in ("market", "limit", "fok"):
             self.lock()
+            self.client.response = {"code":"000000", "data":{"orderTxnReference":"ref-" + kind}}
             command = trade(kind, kind=kind)
             self.executor.execute(command)
             self.executor.execute(command)

@@ -143,6 +143,7 @@ class ExecutionTests(unittest.TestCase):
 
     def test_mixed_order_burst_submits_and_queues_holdings_without_delay(self):
         for kind in ("market", "limit", "fok"):
+            self.client.response = {"code":"000000", "data":{"orderTxnReference":"ref-" + kind}}
             self.executor.execute(trade(kind, kind=kind))
         submissions = [call[1] for call in self.client.calls if call[0] == "submit"]
         self.assertEqual(submissions, [100, 100, 100])
@@ -199,16 +200,16 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(self.holdings.requests, ["order_submission"])
         self.assertEqual(self.events[-1][0], "submitted")
 
-    def test_fok_ack_after_point_two_waits_only_remaining_point_eight(self):
+    def test_fok_waits_one_second_from_verified_reference(self):
         self.client.ack_latency = 0.2
         self.executor.execute(trade(kind="fok"))
         self.assertEqual(self.client.calls[0][2]["entrustProp"], "LO")
         self.assertNotIn("timeInForce", self.client.calls[0][2])
         self.assertEqual(len(self.clock.sleeps), 1)
-        self.assertAlmostEqual(self.clock.sleeps[0], 0.8)
+        self.assertAlmostEqual(self.clock.sleeps[0], 1)
         self.assertAlmostEqual(self.client.calls[0][1], 100.0)
-        self.assertAlmostEqual(self.client.calls[1][1], 101.0)
-        self.assertAlmostEqual(self.journal.get("command-1")["cancel_due"], 1_800_000_101)
+        self.assertAlmostEqual(self.client.calls[1][1], 101.2)
+        self.assertAlmostEqual(self.journal.get("command-1")["cancel_due"], 1_800_000_101.2, places=5)
         self.assertAlmostEqual(self.holdings.scheduled[0][0], 100.2)
         self.assertEqual(self.client.calls[1][2], {"orderTxnReference": "synthetic-ref"})
         names = [event[0] for event in self.timeline]
@@ -221,12 +222,12 @@ class ExecutionTests(unittest.TestCase):
         self.assertFalse(self.events[-1][1]["native_fok"])
         self.assertFalse(self.events[-1][1]["cancellation_deadline_missed"])
 
-    def test_fok_late_ack_cancels_immediately_without_another_second(self):
+    def test_late_reference_still_gets_the_full_second(self):
         self.client.ack_latency = 1.4
         self.executor.execute(trade(kind="fok"))
-        self.assertEqual(self.clock.sleeps, [])
-        self.assertAlmostEqual(self.client.calls[1][1], 101.4)
-        self.assertTrue(self.events[-1][1]["cancellation_deadline_missed"])
+        self.assertEqual(self.clock.sleeps, [1])
+        self.assertAlmostEqual(self.client.calls[1][1], 102.4)
+        self.assertFalse(self.events[-1][1]["cancellation_deadline_missed"])
 
     def test_lost_ack_requests_holdings_without_resubmit_or_guessing_cancel(self):
         self.client.submit_error = OrderOutcomeUnknown("Synthetic timeout")
@@ -238,6 +239,23 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(self.clock.sleeps, [])
         self.assertEqual(self.journal.get(command.command_id)["state"], "unknown")
         self.assertEqual([event[0] for event in self.events], ["unknown", "duplicate"])
+
+    def test_later_operator_verified_ticket_gets_its_own_second_and_one_cancel(self):
+        command = trade(kind="fok")
+        self.client.response = {"code":"000000","data":{}}
+        self.executor.execute(command)
+        self.assertIsNone(self.journal.get(command.command_id)["cancel_due"])
+        self.clock.value += 30
+        row = {"orderTxnReference":"later-ref","ts":"US","code":command.symbol,"entrustProp":"LO",
+               "entrustBs":"1" if command.side=="buy" else "2","entrustAmount":command.quantity,
+               "entrustPrice":command.limit_price,"entrustStatus":"2"}
+        self.client.orders = [row]
+        result = self.executor.reconcile_ioc(command.command_id, "later-ref")
+        self.assertEqual(result["cancel_state"], "requested")
+        self.assertAlmostEqual(self.client.calls[-1][1], 131)
+        self.assertEqual(self.clock.sleeps, [1])
+        self.executor.reconcile_ioc(command.command_id, "later-ref")
+        self.assertEqual(sum(call[0]=="cancel" for call in self.client.calls),1)
 
     def test_missing_ack_reference_is_unknown_and_never_cancelled(self):
         self.client.response = {"code": "000000", "data": {"orderNo": "not-a-transaction-reference"}}
@@ -371,7 +389,7 @@ class ExecutionTests(unittest.TestCase):
             self.client.ack_latency = 0.2
             self.executor.execute(trade(kind="fok"))
             self.assertEqual(reasons, ["periodic"])
-            self.assertAlmostEqual(self.client.calls[1][1], 101)
+            self.assertAlmostEqual(self.client.calls[1][1], 101.2)
         finally:
             release.set()
             publisher.close()

@@ -58,7 +58,7 @@ def plan_order(symbol, side, quantity, kind, *, price=None, allow_pre_post=None,
     if kind == "timed-cancel":
         if isinstance(cancel_after, bool) or not isinstance(cancel_after, (float, int)) or not math.isfinite(cancel_after) or cancel_after <= 0:
             raise ApiError("Cancellation delay must be a finite positive number.")
-        plan["cancellation"] = {"delay_seconds_from_dispatch": cancel_after,
+        plan["cancellation"] = {"delay_seconds_from_verified_ticket": cancel_after,
             "reference_source": "Acknowledged orderTxnReference; reconcile unknown outcomes first",
             "partial_fills_possible": True, "native_fok": False}
     return plan

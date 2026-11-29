@@ -98,7 +98,7 @@ Both implementations use `zhuorui/common/config.py` and the existing private
 Explicit relative API paths resolve against the config's directory. Omitted
 paths point into the checkout. The 600-second setting checks import freshness;
 it is **not** an assumed token lifetime. The cancellation setting targets the
-deadline from dispatch for the Limit/FOK workflow. `api.python_executable`
+deadline from the first verified broker ticket for the Limit/FOK workflow. `api.python_executable`
 optionally overrides the launcher's `.venv-api\Scripts\python.exe`.
 
 Existing credentials, Kafka settings, emulator settings and `trading_enabled`
@@ -317,11 +317,16 @@ If both shares and a notional amount are supplied, explicit shares take preceden
 
 `LIMIT_ORDER_FOK`, `fok`, `fill_or_kill`, and Limit with `time_in_force: FOK` all
 use the one-second cancellation policy. It submits `LO` and targets cancellation
-one second from dispatch. Acknowledgement latency counts toward the second; a
-late acknowledgement triggers cancellation when the reference is known.
+one second after the worker verifies the exact transaction reference. The journal
+saves the reference and deadline together so recovery can use the original due time.
 Network delays can miss the target, and full or partial fills remain possible.
 This is not native all-or-none FOK. An unknown submission without a reference
 is never guessed or blindly resubmitted.
+
+For a previously unnumbered IOC, `reconcile-ioc COMMAND_ID ORDER_REFERENCE`
+verifies the operator-supplied ticket against the original intent and this
+account's broker orders. Once it matches, the worker records the due time and
+cancels any working remainder. A second process uses the same durable claim.
 
 Cancellation sends only the confirmed `orderTxnReference`, timestamp and
 signature. A specific reference must be uniquely present in this account's US

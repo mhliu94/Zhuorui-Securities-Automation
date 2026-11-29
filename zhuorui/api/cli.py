@@ -37,6 +37,9 @@ def parser():
                        help="Limit orders default to pre/post enabled; --no-allow-pre-post restricts them to regular hours")
     cancel = commands.add_parser("plan-cancel", parents=[shared], help="Create an unsigned cancellation plan; sends nothing")
     cancel.add_argument("order_reference")
+    link = commands.add_parser("reconcile-ioc", parents=[shared], help="Verify an exact existing ticket and resume its pending IOC cancellation")
+    link.add_argument("command_id")
+    link.add_argument("order_reference")
     return main
 
 
@@ -76,7 +79,21 @@ def main(argv=None):
             from .session import load_session
             from .client import ApiClient
             client = ApiClient(load_session(settings.session_file, config), settings)
-            if args.command == "check-session":
+            if args.command == "reconcile-ioc":
+                from types import SimpleNamespace
+                from .execution import CommandExecutor
+                from .journal import CommandJournal
+                from .listener_config import load_listener_settings
+                from .session import binding
+                listener = load_listener_settings(args.config, config)
+                journal = CommandJournal(listener.journal_file, binding(config))
+                try:
+                    executor = CommandExecutor(listener, settings, journal, lambda:client,
+                        SimpleNamespace(request=lambda *a, **kw:None), lambda *a, **kw:None, config=config)
+                    result = executor.reconcile_ioc(args.command_id, args.order_reference)
+                finally:
+                    journal.close()
+            elif args.command == "check-session":
                 client.query("account")
                 auth = client.query("trade-auth")
                 result = {"account_session_valid": True, "trading_auth_populated": isinstance(auth.get("data"), dict) and bool(auth["data"]),

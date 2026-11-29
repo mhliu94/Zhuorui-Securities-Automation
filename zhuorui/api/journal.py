@@ -65,6 +65,30 @@ class CommandJournal:
         row = self.db.execute("SELECT * FROM commands WHERE id=?", (command_id,)).fetchone()
         return dict(row) if row else None
 
+    def bind_ioc_ticket(self, command_id, reference, known_at, interval):
+        """Persist the first verified reference and due time together across processes."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.get(command_id)
+            if not row or row["state"] not in {"dispatching", "unknown", "submitted", "cancel_requested", "cancel_unknown", "cancel_rejected"}:
+                raise ApiError("IOC ticket does not belong to an outstanding submission")
+            if json.loads(row["payload"]).get("order_type") != "fok":
+                raise ApiError("Command is not a timed limit order")
+            if row["reference"] not in (None, reference) or self.db.execute(
+                    "SELECT 1 FROM commands WHERE reference=? AND id!=?", (reference, command_id)).fetchone():
+                raise ApiError("Conflicting broker ticket in the command journal")
+            if row["reference"] and row["cancel_due"] is not None:
+                return row["cancel_due"]
+            due = known_at + interval
+            self.db.execute("""UPDATE commands SET state='submitted',reference=?,cancel_due=?,
+                cancel_state='pending',updated=? WHERE id=?""", (reference,due,known_at,command_id))
+            return due
+
+    def claim_ioc_cancel(self, command_id, reference):
+        with self.db:
+            return self.db.execute("""UPDATE commands SET cancel_state='dispatching',updated=?
+                WHERE id=? AND reference=? AND cancel_state='pending'""", (time.time(),command_id,reference)).rowcount == 1
+
     def unresolved(self):
         return [dict(row) for row in self.db.execute("SELECT * FROM commands WHERE state IN ('dispatching','unknown')")]
 

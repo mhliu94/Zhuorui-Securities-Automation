@@ -846,7 +846,7 @@ class CliOrderRetryRoutingTests(unittest.TestCase):
             (
                 ["AAPL", "buy", "1", "--confirm-live-order"],
                 "market",
-                3.0,
+                1.0,
             ),
             (
                 [
@@ -860,7 +860,7 @@ class CliOrderRetryRoutingTests(unittest.TestCase):
                     "--confirm-live-order",
                 ],
                 "limit",
-                3.0,
+                1.0,
             ),
             (
                 [

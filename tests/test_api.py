@@ -95,11 +95,11 @@ class OrderPlanTests(unittest.TestCase):
         self.assertIn(b'"entrustPrice":25.10', canonical(plan))
         self.assertEqual(plan["unsigned_body"]["allowPrePost"], "Y")
 
-    def test_timed_cancel_is_limit_with_dispatch_deadline_and_partial_fills(self):
+    def test_timed_cancel_is_limit_with_ticket_deadline_and_partial_fills(self):
         plan = plan_order("BILI", "buy", 1, "timed-cancel", price="25")
         self.assertEqual(plan["unsigned_body"]["entrustProp"], "LO")
         self.assertNotIn("timeInForce", plan["unsigned_body"])
-        self.assertEqual(plan["cancellation"]["delay_seconds_from_dispatch"], 1)
+        self.assertEqual(plan["cancellation"]["delay_seconds_from_verified_ticket"], 1)
         self.assertTrue(plan["cancellation"]["partial_fills_possible"])
 
     def test_cancel_uses_transaction_reference_only(self):
