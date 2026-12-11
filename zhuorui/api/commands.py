@@ -30,6 +30,7 @@ class TradingCommand:
     limit_price: Decimal | None
     notional_usd: Decimal | None = None
     allow_pre_post: bool | None = None
+    ioc_cancel_after_ms: int | None = None
 
     def __post_init__(self):
         if self.allow_pre_post is None:
@@ -198,7 +199,7 @@ def command_targets_configured_account(payload: dict, config: dict, *, server_id
 def parse_command(payload: dict, config: dict, *, message_id=None, server_id=None):
     """Return a validated command, or None for an explicitly different target.
 
-    FOK means the user's one-second cancellation policy, not native FOK.  Market
+    FOK is the legacy spelling of the timed cancellation policy. Market
     price aliases are rejected rather than changing the order's execution type.
     Legacy cancellation without a reference is represented as cancel_all; the
     transport must independently decide whether it can safely support that flow.
@@ -279,7 +280,11 @@ def parse_command(payload: dict, config: dict, *, message_id=None, server_id=Non
             raise CommandError("MARKET_ORDER requires qty_shares or notional_usd.")
     elif price is None or quantity is None:
         raise CommandError("LIMIT_ORDER and LIMIT_ORDER_FOK require qty_shares and limit_price.")
-    return TradingCommand(command_id, symbol, side, quantity, kind, price, notional, allow_pre_post)
+    delay = payload.get("ioc_cancel_after_ms")
+    if "ioc_cancel_after_ms" in payload:
+        if kind != "fok" or type(delay) is not int or not 0 <= delay <= 300_000:
+            raise CommandError("IOC cancellation delay must be an integer from 0 to 300000 ms")
+    return TradingCommand(command_id, symbol, side, quantity, kind, price, notional, allow_pre_post, delay)
 
 
 def _timestamp(value):
@@ -333,6 +338,8 @@ def command_fingerprint(command: TradingCommand | CancelCommand) -> str:
     """Stable semantic payload digest for detecting reuse of an ID for a new order."""
     values = asdict(command)
     values.pop("command_id")
+    if values.get("ioc_cancel_after_ms") is None:
+        values.pop("ioc_cancel_after_ms", None)  # Preserve pre-upgrade command fingerprints.
     if isinstance(command, CancelCommand) and values.get("order_created_at") is None:
         values.pop("order_created_at", None)  # preserve fingerprints of pre-upgrade journal entries
     for key, value in values.items():

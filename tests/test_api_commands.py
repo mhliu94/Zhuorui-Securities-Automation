@@ -19,6 +19,16 @@ def order(**updates):
 
 
 class ApiCommandTests(unittest.TestCase):
+    def test_ioc_duration_is_part_of_the_intent(self):
+        base = order(type="LIMIT_ORDER_IOC", limit_price="2.50")
+        zero = parse_command(dict(base, ioc_cancel_after_ms=0), CONFIG)
+        timed = parse_command(dict(base, ioc_cancel_after_ms=4675), CONFIG)
+        self.assertEqual(timed.ioc_cancel_after_ms, 4675)
+        self.assertNotEqual(command_fingerprint(zero), command_fingerprint(timed))
+        for delay in (True, None, "5", 5.5, -1, 300001):
+            with self.assertRaises(CommandError):
+                parse_command(dict(base, ioc_cancel_after_ms=delay), CONFIG)
+
     def test_exact_cancel_separates_command_id_from_broker_id(self):
         command = parse_command({"type": "CANCEL_ORDER", "account_id": "ACC-ZHUORUI",
             "command_id": "cancel-1", "order_id": "broker-99", "order_reference": "broker-99"}, CONFIG)

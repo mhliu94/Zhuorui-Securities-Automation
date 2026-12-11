@@ -221,6 +221,16 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(len(self.client.calls), 4)
         self.assertEqual(self.journal.pending_cancellations(), [])
 
+    def test_ioc_ticket_deadline_overrides_default_in_milliseconds(self):
+        from dataclasses import replace
+        for delay in (0, 4000, 4623, 6000):
+            key = "ioc-" + str(delay)
+            self.client.response = {"code": "000000", "data": {"orderTxnReference": key}}
+            before = self.clock.wall()
+            self.executor.execute(replace(trade(key, "fok"), ioc_cancel_after_ms=delay))
+            self.assertAlmostEqual(self.journal.get(key)["cancel_due"], before + delay / 1000, places=5)
+            self.assertAlmostEqual(self.clock.wall(), before + delay / 1000, places=5)
+
     def test_fok_waits_one_second_from_verified_reference(self):
         self.client.ack_latency = 0.2
         self.executor.execute(trade(kind="fok"))

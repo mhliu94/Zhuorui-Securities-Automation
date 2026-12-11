@@ -1,4 +1,4 @@
-"""Command execution and one-second cancellation, independent of Kafka/Android."""
+"""Command execution and per-ticket cancellation, independent of Kafka/Android."""
 from dataclasses import asdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import copy
@@ -151,6 +151,8 @@ class CommandExecutor:
 
     def submit(self, client, command, *, background_ioc=False):
         quantity, price = command.quantity, command.limit_price
+        delay = command.ioc_cancel_after_ms
+        interval = self.api_settings.cancel_after_seconds if delay is None else delay / 1000
         kind = "timed-cancel" if command.order_type == "fok" else command.order_type
         allow_pre_post, details = command.allow_pre_post, {}
         if kind == "market":
@@ -159,7 +161,7 @@ class CommandExecutor:
             kind, quantity, price, allow_pre_post, details = client.prepare_market_order(
                 command.symbol, command.side, quantity, command.notional_usd)
         plan_order(command.symbol, command.side, quantity, kind, price=price,
-                   allow_pre_post=allow_pre_post, cancel_after=self.api_settings.cancel_after_seconds)
+                   allow_pre_post=allow_pre_post, cancel_after=interval)
         self.journal.update(command.command_id, "dispatching", execution=details)
         if details:
             log_event("api.commands", "Market order prepared.", command_id=command.command_id, **details)
@@ -176,7 +178,7 @@ class CommandExecutor:
                 raise OrderOutcomeUnknown("Broker acknowledged submission without a usable order reference; reconcile before another order.") from None
             if kind == "timed-cancel":
                 known_mono, known_at = self.now(), self.wall()
-                due = self.journal.bind_ioc_ticket(command.command_id, reference, known_at, self.api_settings.cancel_after_seconds)
+                due = self.journal.bind_ioc_ticket(command.command_id, reference, known_at, interval)
                 deadline = known_mono + max(0, due - known_at)
             else:
                 self.journal.update(command.command_id, "submitted", reference=reference)
@@ -257,7 +259,9 @@ class CommandExecutor:
         if not amounts_match:
             raise ApiError("Broker ticket quantity or limit differs from the IOC")
         known = self.wall()
-        due = self.journal.bind_ioc_ticket(command_id, reference, known, self.api_settings.cancel_after_seconds)
+        delay = intent.get("ioc_cancel_after_ms")
+        interval = self.api_settings.cancel_after_seconds if delay is None else delay / 1000
+        due = self.journal.bind_ioc_ticket(command_id, reference, known, interval)
         status = str(row["entrustStatus"])
         if status in TERMINAL_STATES | PENDING_CANCEL_STATES:
             self.journal.update(command_id, "submitted", cancel_state="terminal" if status in TERMINAL_STATES else "requested")

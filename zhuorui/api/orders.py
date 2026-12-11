@@ -56,8 +56,8 @@ def plan_order(symbol, side, quantity, kind, *, price=None, allow_pre_post=None,
     plan = {"mode": "offline_plan", "path": "/as_trade/api/order/v1/entrust_enter",
             "unsigned_body": payload, "request_sent": False}
     if kind == "timed-cancel":
-        if isinstance(cancel_after, bool) or not isinstance(cancel_after, (float, int)) or not math.isfinite(cancel_after) or cancel_after <= 0:
-            raise ApiError("Cancellation delay must be a finite positive number.")
+        if isinstance(cancel_after, bool) or not isinstance(cancel_after, (float, int)) or not math.isfinite(cancel_after) or cancel_after < 0:
+            raise ApiError("Cancellation delay must be a finite nonnegative number.")
         plan["cancellation"] = {"delay_seconds_from_verified_ticket": cancel_after,
             "reference_source": "Acknowledged orderTxnReference; reconcile unknown outcomes first",
             "partial_fills_possible": True, "native_fok": False}
