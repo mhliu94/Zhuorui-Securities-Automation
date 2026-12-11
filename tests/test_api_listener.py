@@ -42,6 +42,19 @@ class ApiRecordHandlingTests(unittest.TestCase):
         with patch("zhuorui.api.listener.time.time", return_value=NOW):
             handle_record(value, CONFIG, SETTINGS, self.executor, self.emit)
 
+    def test_both_transfer_legs_use_background_cancellation(self):
+        for delay in (0, 5000):
+            with self.subTest(delay=delay):
+                self.executor.reset_mock()
+                self.handle(record({"id": f"test-{delay}", "type": "LIMIT_ORDER_IOC",
+                                    "trading_mode": "T", "account_num_id": 7, "symbol": "BILI",
+                                    "side": "sell", "qty_shares": 1, "limit_price": "12.34",
+                                    "time_in_force": "IOC", "ioc_cancel_after_ms": delay}))
+                self.executor.execute.assert_called_once()
+                args, kwargs = self.executor.execute.call_args
+                self.assertEqual(args[0].ioc_cancel_after_ms, delay)
+                self.assertTrue(kwargs["background_ioc"])
+
     def test_matching_market_dispatches_native_market_command(self):
         self.handle(record())
         self.executor.execute.assert_called_once()

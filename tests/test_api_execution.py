@@ -221,6 +221,72 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(len(self.client.calls), 4)
         self.assertEqual(self.journal.pending_cancellations(), [])
 
+    def test_active_cancel_does_not_block_intake_but_an_unknown_cancel_does(self):
+        started, release = threading.Event(), threading.Event()
+        original = self.client.cancel_order
+
+        def cancel(reference):
+            if reference == "synthetic-ref":
+                started.set()
+                assert release.wait(5)
+                raise TimeoutError()
+            return original(reference)
+
+        self.client.cancel_order = cancel
+        self.executor.sleep = lambda delay: None
+        try:
+            self.executor.execute(trade(kind="fok"), background_ioc=True)
+            self.assertTrue(started.wait(2))
+            self.client.response = {"code": "000000", "data": {"orderTxnReference": "second"}}
+            self.executor.execute(trade("second", kind="fok"), background_ioc=True)
+            self.assertEqual(self.journal.get("second")["state"], "submitted")
+        finally:
+            release.set()
+            self.executor.drain_iocs()
+        self.assertEqual(self.journal.get("command-1")["cancel_state"], "unknown")
+        self.executor.execute(trade("third", kind="fok"), background_ioc=True)
+        self.assertEqual(self.journal.get("third")["state"], "blocked")
+
+    def test_ten_ioc_timers_run_before_the_next_waits(self):
+        from concurrent.futures import FIRST_COMPLETED, wait
+        from unittest.mock import patch
+
+        started = threading.Barrier(11, timeout=5)
+        first, rest = threading.Event(), threading.Event()
+        original = CommandExecutor._cancel_on_deadline
+
+        def hold(worker, client, command, reference, deadline):
+            if reference != "ticket-10":
+                started.wait()
+                gate = first if reference == "ticket-0" else rest
+                self.assertTrue(gate.wait(5))
+            original(worker, client, command, reference, deadline)
+
+        def capacity_wait(jobs, *, return_when):
+            self.assertEqual(len(jobs), 10)
+            self.assertEqual(return_when, FIRST_COMPLETED)
+            first.set()
+            return wait(jobs, timeout=3, return_when=return_when)
+
+        self.executor.sleep = lambda delay: None
+        try:
+            with patch.object(CommandExecutor, "_cancel_on_deadline", hold), patch(
+                    "zhuorui.api.execution.wait", side_effect=capacity_wait):
+                for i in range(11):
+                    if i == 10:
+                        started.wait()
+                        self.assertEqual(len(self.journal.pending_cancellations()), 10)
+                    ref = f"ticket-{i}"
+                    self.client.response = {"code": "000000", "data": {"orderTxnReference": ref}}
+                    self.executor.execute(trade(str(i), kind="fok"), background_ioc=True)
+                self.assertTrue(first.is_set())
+        finally:
+            first.set()
+            rest.set()
+            self.executor.drain_iocs()
+        self.assertFalse(self.journal.pending_cancellations())
+        self.assertEqual([c[0] for c in self.client.calls].count("cancel"), 11)
+
     def test_ioc_ticket_deadline_overrides_default_in_milliseconds(self):
         from dataclasses import replace
         for delay in (0, 4000, 4623, 6000):

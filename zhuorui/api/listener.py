@@ -255,8 +255,7 @@ def handle_record(record, config, settings, executor, emit):
             executor.reject_before_execution(command, str(exc), issued_at)
             raise
         with latency.span("command_execution", "execute", payload):
-            if (getattr(command, "order_type", None) == "fok"
-                    and str(payload.get("trading_mode", "")).strip().upper() != "T"):
+            if getattr(command, "order_type", None) == "fok":
                 executor.execute(command, background_ioc=True)
             else:
                 executor.execute(command)

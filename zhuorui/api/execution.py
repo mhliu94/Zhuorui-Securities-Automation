@@ -57,6 +57,8 @@ def cancel_references(response, command):
 
 
 class CommandExecutor:
+    MAX_PENDING_IOCS = 10
+
     def __init__(self, settings, api_settings, journal, client_provider, holdings, emit, *, config=None, now=time.monotonic, wall=time.time, sleep=time.sleep):
         self.settings, self.api_settings, self.journal = settings, api_settings, journal
         self.client_provider, self.holdings, self.emit = client_provider, holdings, emit
@@ -64,7 +66,7 @@ class CommandExecutor:
         self.trade_authorizer = TradeAuthorizer(config or {})
 
         self._timers = None
-        self._jobs = set()
+        self._jobs = {}
 
     def drain_iocs(self):
         if self._timers is not None:
@@ -73,10 +75,21 @@ class CommandExecutor:
         self._collect()
 
     def _collect(self):
-        for job in tuple(self._jobs):
+        for key, job in list(self._jobs.items()):
             if job.done():
-                self._jobs.remove(job)
+                del self._jobs[key]
                 job.result()
+
+    def _needs_reconciliation(self):
+        for row in self.journal.unresolved():
+            # An active timer owns this withdrawal. Interrupted sends and
+            # uncertain outcomes still block the account across restarts.
+            job = self._jobs.get(row["id"])
+            if (row["state"] == "submitted" and row["cancel_state"] == "dispatching"
+                    and job is not None and not job.done()):
+                continue
+            return True
+        return False
 
     def _run_timer(self, client, command, reference, deadline):
         # SQLite connections belong to the thread which created them. Each
@@ -107,9 +120,9 @@ class CommandExecutor:
     def execute(self, command, *, background_ioc=False):
         if self._jobs:
             if not background_ioc:
-                wait(self._jobs)
-            elif len(self._jobs) >= 2:
-                wait(self._jobs, return_when=FIRST_COMPLETED)
+                wait(self._jobs.values())
+            elif len(self._jobs) >= self.MAX_PENDING_IOCS:
+                wait(self._jobs.values(), return_when=FIRST_COMPLETED)
             self._collect()
         if not self.journal.claim(command.command_id, asdict(command), semantic_digest=command_fingerprint(command)):
             previous = self.journal.get(command.command_id)
@@ -119,7 +132,7 @@ class CommandExecutor:
             self.journal.update(command.command_id, "disabled", message="Live order execution is disabled.")
             self.emit(command, "disabled", "Live order execution is disabled; command received without submitting a trade.")
             return
-        if self.journal.unresolved():
+        if self._needs_reconciliation():
             self.journal.update(command.command_id, "blocked", message="Earlier submission has an unknown outcome.")
             self.emit(command, "blocked", "An earlier submission needs reconciliation in the app; no new order was sent.")
             return
@@ -197,10 +210,11 @@ class CommandExecutor:
         if deadline is not None:
             if background_ioc:
                 if self._timers is None:
-                    self._timers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="zhuorui-ioc")
+                    self._timers = ThreadPoolExecutor(
+                        max_workers=self.MAX_PENDING_IOCS, thread_name_prefix="zhuorui-ioc")
                 job = self._timers.submit(copy_context().run, self._run_timer,
                                           client, command, reference, deadline)
-                self._jobs.add(job)
+                self._jobs[command.command_id] = job
             else:
                 self._cancel_on_deadline(client, command, reference, deadline)
         else:
