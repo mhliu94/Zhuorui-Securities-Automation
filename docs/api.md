@@ -231,6 +231,15 @@ Preserve this journal across restarts. By default it sits beside the command
 journal with the suffix `.order-snapshots.sqlite3`; override its location with
 `api.order_snapshot_journal_file`. An empty day sends no order messages.
 
+Working tickets stay under observation across Eastern midnight. If the first
+poll follows midnight, the worker uses an acknowledged placement's transaction
+reference and submission day to find its broker record. The history read
+checks the symbol, side and requested share quantity before reporting a status.
+New confirmations survive multi-day downtime. For journals created before
+this change, first-report recovery covers placements from the preceding Eastern
+day. The publisher retries a saved prior-day sequence before sending a later
+fill or cancellation for the same ticket.
+
 Order-query or publication failures are recorded independently in the listener
 status (`last_orders_error`, `last_orders_query`, `last_orders_publish`,
 `last_orders_count`, `orders_publish_count`) and logs. They do not suppress an

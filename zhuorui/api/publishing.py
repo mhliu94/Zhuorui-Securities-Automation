@@ -5,7 +5,7 @@ import hashlib
 import heapq
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 import queue
@@ -96,6 +96,8 @@ class HoldingsPublisher:
         self.order_failures = 0
         self.order_journal = None
         self.history_cursor = None
+        self.prior_history_day = None
+        self.next_prior_history_check = 0
         from .account_delta import AccountDeltaPublisher
         self._account_deltas = AccountDeltaPublisher()
         from .holdings_timer import HoldingsTimer, PositionProjection
@@ -228,6 +230,109 @@ class HoldingsPublisher:
                     db.execute("UPDATE commands SET refusal_reported=1 WHERE id=?", (cid,))
                 self.orders_published += 1
 
+    def _first_overnight_observations(self, client, observed, visible):
+        """Find a broker-confirmed placement that crossed midnight before its first poll."""
+        from .execution import order_rows
+        from .errors import SessionExpired
+        from .market_data import NEW_YORK
+        from .order_snapshot import order_snapshots, order_detail_snapshot
+        from .session import binding
+
+        day = observed.astimezone(NEW_YORK).date()
+        now = self.now()
+        if self.prior_history_day == day and now < self.next_prior_history_check:
+            return []
+        self.prior_history_day = day
+        self.next_prior_history_check = now + self.timer.interval
+        path = getattr(self.settings, "journal_file", None)
+        if path is None or not Path(path).is_file():
+            return []
+        midnight = datetime.combine(day, datetime.min.time(), tzinfo=NEW_YORK)
+        previous_midnight = midnight - timedelta(days=1)
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            bound = db.execute("SELECT value FROM metadata WHERE key='binding'").fetchone()
+            if not bound or json.loads(bound[0]) != binding(self.config):
+                raise ApiError("Command journal belongs to another account.")
+            # Pre-upgrade journals only supply the placement time. Limit their
+            # initial recovery to the preceding Eastern day. New, explicitly
+            # acknowledged tickets survive longer periods of downtime.
+            placements = db.execute("""SELECT reference,payload,created,ticket_acknowledged_at FROM commands
+                WHERE reference IS NOT NULL AND state IN ('submitted','reconciled') AND created < ?
+                AND (ticket_acknowledged_at IS NOT NULL OR created >= ?)
+                AND json_extract(payload,'$.order_type') IN ('market','limit','fok')""",
+                (midnight.timestamp(), previous_midnight.timestamp())).fetchall()
+        by_day = {}
+        for reference, payload, created, acknowledged in placements:
+            if reference in visible or self.order_journal and self.order_journal.has_observation(reference):
+                continue
+            order = json.loads(payload, parse_float=Decimal)
+            # The worker can send before midnight and receive the reply after.
+            dates = {datetime.fromtimestamp(stamp, NEW_YORK).date() for stamp in (created, acknowledged or created)}
+            for placement_day in dates:
+                if placement_day < day:
+                    by_day.setdefault(placement_day, {}).setdefault(reference, []).append(order)
+        snapshots = []
+        for placement_day, waiting in sorted(by_day.items()):
+            try:
+                rows = order_rows(client.query_orders_for_date(placement_day))
+                matched = [row for row in rows if row.get("orderTxnReference") in waiting]
+                listed = order_snapshots(self.config, {"code": "000000", "data": matched},
+                                         now=observed, creation_day=placement_day)
+            except SessionExpired:
+                raise
+            except Exception as exc:
+                log_event("api.publisher", "Prior-day order history unavailable; will retry.",
+                          level="WARNING", stage="order_history_query", error=exc)
+                continue
+            for snapshot in listed:
+                reference = snapshot["order_id"]
+                intents = waiting[reference]
+                if (len(intents) != 1 or reference in visible or snapshot["symbol"] != intents[0]["symbol"].upper()
+                        or snapshot["side"] != intents[0]["side"].upper()
+                        or intents[0].get("quantity") not in (None, snapshot["quantity"])):
+                    continue
+                if snapshot["filled_quantity"] and snapshot["average_fill_price"] is None:
+                    created = datetime.fromisoformat(snapshot["created_at"])
+                    try:
+                        detail = client.query_order_detail(reference, round(created.timestamp() * 1000))
+                        snapshot = order_detail_snapshot(self.config, detail, snapshot, now=observed, tracked=True)
+                    except SessionExpired:
+                        raise
+                    except Exception as exc:
+                        log_event("api.publisher", "Prior-day order detail unavailable; will retry.",
+                                  level="WARNING", stage="order_detail_query", error=exc)
+                        continue
+                snapshots.append(snapshot)
+                visible.add(reference)
+        return snapshots
+
+    def _deliver_order(self, event):
+        if len(canonical(event)) > 65536:
+            raise ApiError("Order snapshot exceeds the KTrader 64 KiB limit.")
+        key = canonical([event["account_id"], event["order_id"]])
+        with latency.span("report_delivery", "order_status", event):
+            self.producer.send(self.settings.order_status_topic, event, key=key).get(timeout=10)
+        self.orders_published += 1
+        if not self.order_journal.ack(event):
+            raise ApiError("Order snapshot state changed before its acknowledgment was recorded.")
+
+    def _retry_overnight_deliveries(self, day):
+        from .market_data import NEW_YORK
+        retried, blocked = {}, set()
+        for event in self.order_journal.pending():
+            created = datetime.fromisoformat(event["created_at"].replace("Z", "+00:00"))
+            if created.astimezone(NEW_YORK).date() >= day:
+                continue
+            reference = event["order_id"]
+            try:
+                self._deliver_order(event)
+                retried[reference] = event["sequence"]
+            except Exception as exc:
+                blocked.add(reference)
+                log_event("api.publisher", "Prior order delivery deferred; saved sequence retained.",
+                          level="WARNING", stage="order_delivery", error=exc)
+        return retried, blocked
+
     def publish_orders(self, reason):
         """Publish all orders created today in Eastern time, including terminal ones.
 
@@ -248,9 +353,13 @@ class HoldingsPublisher:
             log_event("api.publisher", "Command refusal delivery deferred; durable record retained.",
                       level="ERROR", error=exc)
         try:
-            client = self.client_provider()
             sweep_ms = int(self.wall() * 1000)
             day = datetime.fromtimestamp(sweep_ms / 1000, NEW_YORK).date()
+            path = getattr(self.settings, "order_snapshot_journal_file", None)
+            if self.order_journal is None and path is not None and Path(path).exists():
+                self.order_journal = OrderPublicationJournal(path, binding(self.config))
+            retried, blocked = self._retry_overnight_deliveries(day) if self.order_journal else ({}, set())
+            client = self.client_provider()
             stage = "order_history_query"
             if self.history_cursor is None or self.history_cursor[0] != day or sweep_ms < self.history_cursor[1]:
                 history = order_rows(client.query_orders_for_date(day))
@@ -277,10 +386,8 @@ class HoldingsPublisher:
             stage = "order_snapshot"
             snapshots = order_snapshots(self.config, {"code": "000000", "data": list(merged.values())},
                                         now=observed_at)
-            path = getattr(self.settings, "order_snapshot_journal_file", None)
-            if self.order_journal is None and path is not None and Path(path).exists():
-                self.order_journal = OrderPublicationJournal(path, binding(self.config))
             visible = {snapshot["order_id"] for snapshot in snapshots}
+            snapshots.extend(self._first_overnight_observations(client, observed_at, visible))
             if self.order_journal is not None:
                 for saved in self.order_journal.tracked():
                     if saved["order_id"] in visible:
@@ -351,33 +458,30 @@ class HoldingsPublisher:
             except Exception as exc:
                 log_event("api.publisher", "Position delta delivery deferred.", level="ERROR", error=exc)
             stage = "order_journal"
-            path = getattr(self.settings, "order_snapshot_journal_file", None)
-            if self.order_journal is None and (snapshots or path is not None and Path(path).exists()):
+            if self.order_journal is None and snapshots:
                 self.order_journal = OrderPublicationJournal(path, binding(self.config))
             events = {}
             # Persist the complete batch before any network send. A failed
             # send near midnight must not drop the remaining orders or retries.
             for snapshot in snapshots:
+                if snapshot["order_id"] in blocked:
+                    continue
                 event = self.order_journal.prepare(snapshot)
                 events[(event["account_id"], event["order_id"])] = event
             if self.order_journal is not None:
                 for event in self.order_journal.pending():
                     events.setdefault((event["account_id"], event["order_id"]), event)
             for event in events.values():
-                if len(canonical(event)) > 65536:
-                    raise ApiError("Order snapshot exceeds the KTrader 64 KiB limit.")
-                stage = "order_kafka_send"
-                key = canonical([event["account_id"], event["order_id"]])
-                with latency.span("report_delivery", "order_status", event):
-                    self.producer.send(self.settings.order_status_topic, event, key=key).get(timeout=10)
-                self.orders_published += 1
-                stage = "order_journal_ack"
-                if not self.order_journal.ack(event):
-                    raise ApiError("Order snapshot state changed before its acknowledgment was recorded.")
+                if event["order_id"] in blocked or retried.get(event["order_id"]) == event["sequence"]:
+                    continue
+                stage = "order_delivery"
+                self._deliver_order(event)
+            if blocked:
+                raise ApiError("Prior-day order delivery failed; pending snapshots retained for retry.")
             values = dict(last_orders_query=observed_at.isoformat(),
                           orders_publish_count=self.orders_published, last_orders_count=len(snapshots),
                           last_orders_date=day.isoformat(), last_orders_reason=reason)
-            if events:
+            if events or retried:
                 values["last_orders_publish"] = utc_now()
             if hasattr(self.client_provider, "report_orders_success"):
                 self.client_provider.report_orders_success(client, **values)
@@ -385,7 +489,7 @@ class HoldingsPublisher:
                 self.state.orders_recovered(**values)
             log_event("api.publisher", "Today's order refresh completed.", reason=reason,
                       orders=len(snapshots), published=self.orders_published,
-                      retried_prior_orders=len(events) - len(snapshots),
+                      retried_prior_orders=len(retried) + len(events) - len(snapshots),
                       recovered_after_failures=self.order_failures, total_seconds=round(self.now() - start, 3))
             self.order_failures = 0
             self.history_cursor = (day, sweep_ms)

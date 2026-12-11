@@ -33,6 +33,8 @@ class CommandJournal:
             self.db.execute("ALTER TABLE commands ADD COLUMN execution TEXT")
         if "refusal_reported" not in {row[1] for row in self.db.execute("PRAGMA table_info(commands)")}:
             self.db.execute("ALTER TABLE commands ADD COLUMN refusal_reported INTEGER NOT NULL DEFAULT 0")
+        if "ticket_acknowledged_at" not in {row[1] for row in self.db.execute("PRAGMA table_info(commands)")}:
+            self.db.execute("ALTER TABLE commands ADD COLUMN ticket_acknowledged_at REAL")
         self.db.execute("""CREATE INDEX IF NOT EXISTS pending_refusals ON commands(created)
             WHERE refusal_reported=0 AND reference IS NULL AND state IN ('rejected','disabled','blocked')""")
         self.db.execute("INSERT OR IGNORE INTO metadata VALUES ('binding',?)", (encoded,))
@@ -54,12 +56,14 @@ class CommandJournal:
         return True
 
     def update(self, command_id, state, *, reference=None, cancel_due=None, cancel_state=None, message=None, execution=None):
+        now = time.time()
+        acknowledged = now if reference and state == "submitted" else None
         with self.db:
             self.db.execute("""UPDATE commands SET state=?, updated=?, reference=COALESCE(?,reference),
                 cancel_due=COALESCE(?,cancel_due), cancel_state=COALESCE(?,cancel_state), message=?,
-                execution=COALESCE(?,execution) WHERE id=?""",
-                (state, time.time(), reference, cancel_due, cancel_state, message,
-                 canonical(execution).decode() if execution is not None else None, command_id))
+                execution=COALESCE(?,execution), ticket_acknowledged_at=COALESCE(ticket_acknowledged_at,?) WHERE id=?""",
+                (state, now, reference, cancel_due, cancel_state, message,
+                 canonical(execution).decode() if execution is not None else None, acknowledged, command_id))
 
     def get(self, command_id):
         row = self.db.execute("SELECT * FROM commands WHERE id=?", (command_id,)).fetchone()
@@ -81,7 +85,8 @@ class CommandJournal:
                 return row["cancel_due"]
             due = known_at + interval
             self.db.execute("""UPDATE commands SET state='submitted',reference=?,cancel_due=?,
-                cancel_state='pending',updated=? WHERE id=?""", (reference,due,known_at,command_id))
+                cancel_state='pending',updated=?,ticket_acknowledged_at=COALESCE(ticket_acknowledged_at,?)
+                WHERE id=?""", (reference,due,known_at,known_at,command_id))
             return due
 
     def claim_ioc_cancel(self, command_id, reference):

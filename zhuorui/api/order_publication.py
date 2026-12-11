@@ -168,6 +168,11 @@ class OrderPublicationJournal:
         except sqlite3.Error:
             raise ApiError("Could not persist order snapshot before publication; check the order snapshot journal.") from None
 
+    def has_observation(self, order_id):
+        identity = self._identity({"account_id": self.account_id, "order_id": order_id})
+        with self._lock:
+            return self.db.execute("SELECT 1 FROM order_publications WHERE id=?", (identity,)).fetchone() is not None
+
     def confirmed_terminal_price(self, snapshot):
         """Reuse the confirmed price only for the same terminal execution."""
         if snapshot["status"] not in {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}:

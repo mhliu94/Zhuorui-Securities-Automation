@@ -349,6 +349,110 @@ class OrderPublishingTests(unittest.TestCase):
         self.assertEqual(replacement.order_journal.pending(), [])
         self.assertEqual(self.state.values["last_orders_count"], 0)
 
+    def test_first_poll_after_midnight_recovers_only_acknowledged_prior_ticket(self):
+        from zhuorui.api.journal import CommandJournal
+        from zhuorui.api.market_data import NEW_YORK
+        from zhuorui.api.session import binding
+        before = datetime.fromisoformat("2026-12-09T04:59:59+00:00")
+        after = before + timedelta(seconds=3)
+        original = order("overnight", created=before, status="6")
+        unrelated = order("another-ticket", created=before, status="6")
+        today = order("today", created=after)
+        self.current = [today]
+        with patch("zhuorui.api.journal.time.time", return_value=before.timestamp()):
+            journal = CommandJournal(self.settings.journal_file, binding(self.config))
+            try:
+                journal.claim("child", {"order_type":"limit", "symbol":"DEMO", "side":"buy", "quantity":10,
+                                        "limit_price":12.25})
+                journal.update("child", "submitted", reference="overnight")
+            finally:
+                journal.close()
+        prior_day = before.astimezone(NEW_YORK).date()
+        self.client.query_orders_for_date.side_effect = lambda day: {
+            "code":"000000", "data":[unrelated, original] if day == prior_day else []}
+        self.publisher.wall = lambda: after.timestamp()
+        self.publisher.publish_orders("startup")
+        reports = {event.args[1]["order_id"]:event.args[1] for event in self.events()}
+        self.assertEqual(set(reports), {"overnight", "today"})
+        final = reports["overnight"]
+        self.assertEqual((final["command_id"], final["created_at"], final["status"], final["filled_quantity"]),
+                         ("child", before.isoformat(), "CANCELED", 0))
+        self.assertEqual(final["updated_at"], after.isoformat())
+        self.publisher.close()
+        self.producer.send.reset_mock()
+        self.client.query_orders_for_date.reset_mock()
+        restarted = self.make_publisher()
+        self.addCleanup(restarted.close)
+        restarted.wall = lambda: (after + timedelta(seconds=10)).timestamp()
+        restarted.publish_orders("startup")
+        self.assertEqual([event.args[1]["order_id"] for event in self.events()], ["today"])
+        self.assertNotIn(prior_day, [c.args[0] for c in self.client.query_orders_for_date.call_args_list])
+
+    def test_prior_pending_sequence_is_delivered_before_overnight_terminal_change(self):
+        before = datetime.fromisoformat("2026-12-09T04:59:59+00:00")
+        after = before + timedelta(seconds=3)
+        original = order("carried", created=before)
+        self.current = [original]
+        self.publisher.wall = lambda: before.timestamp()
+        self.producer.send.return_value.get.side_effect = TimeoutError()
+        self.publisher.publish_orders("order_poll")
+        first = deepcopy(self.events()[0].args[1])
+        self.publisher.close()
+        self.current = []
+        self.history = [dict(original, entrustStatus="8", businessAmount=10)]
+        self.producer.send.reset_mock()
+        self.producer.send.return_value.get.side_effect = None
+        restarted = self.make_publisher()
+        self.addCleanup(restarted.close)
+        restarted.wall = lambda: after.timestamp()
+        restarted.publish_orders("startup")
+        events = [call.args[1] for call in self.events()]
+        self.assertEqual([(r["status"], r["sequence"]) for r in events], [("NEW", 1), ("FILLED", 2)])
+        self.assertEqual(canonical(events[0]), canonical(first))
+        self.assertEqual(events[1]["filled_quantity"], 10)
+        self.assertEqual(events[1]["created_at"], before.isoformat())
+        self.assertFalse(restarted.order_journal.pending())
+
+    def test_old_ack_requires_matching_broker_evidence_and_fill_detail_after_restart(self):
+        from zhuorui.api.journal import CommandJournal
+        from zhuorui.api.market_data import NEW_YORK
+        from zhuorui.api.session import binding
+        before = datetime.fromisoformat("2026-11-01T03:59:59+00:00")
+        after = before + timedelta(days=4)
+        prior_day = before.astimezone(NEW_YORK).date()
+        self.current = []
+        prior = order("closed", status="8", created=before, filled=10)
+        wrong = order("different-terms", created=before, status="6")
+        wrong["entrustAmount"] = 20
+        self.history = [prior, wrong]
+        self.client.query_orders_for_date.side_effect = lambda day: {
+            "code":"000000", "data":self.history if day == prior_day else []}
+        intent = {"order_type":"limit", "symbol":"DEMO", "side":"buy", "quantity":10, "limit_price":12.25}
+        journal = CommandJournal(self.settings.journal_file, binding(self.config))
+        with patch("zhuorui.api.journal.time.time", return_value=before.timestamp()):
+            for ref in ("closed", "different-terms", "legacy", "unconfirmed"):
+                journal.claim("child-" + ref, intent)
+                journal.update("child-" + ref, "unknown" if ref == "unconfirmed" else "submitted", reference=ref)
+        with journal.db:
+            journal.db.execute("UPDATE commands SET ticket_acknowledged_at=NULL WHERE reference='legacy'")
+        journal.close()
+        self.history += [order(ref, created=before, status="6") for ref in ("legacy", "unconfirmed")]
+        self.publisher.wall = lambda: after.timestamp()
+        detail = self.client.query_order_detail.side_effect
+        self.client.query_order_detail.side_effect = ApiError("Detail unavailable")
+        self.publisher.publish_orders("startup")
+        self.assertEqual(self.events(), [])
+        self.publisher.close()
+        replacement = self.make_publisher()
+        self.addCleanup(replacement.close)
+        replacement.wall = lambda: after.timestamp()
+        self.client.query_order_detail.side_effect = detail
+        replacement.publish_orders("startup")
+        self.assertEqual(len(self.events()), 1)
+        result = self.events()[0].args[1]
+        self.assertEqual((result["order_id"], result["command_id"], result["status"], result["filled_quantity"],
+                          result["average_fill_price"]), ("closed", "child-closed", "FILLED", 10, 12.125))
+
     def test_mismatched_journal_ack_is_not_reported_as_refresh_success(self):
         journal = Mock()
         journal.prepare.side_effect = lambda snapshot: {**snapshot, "sequence": 1}
