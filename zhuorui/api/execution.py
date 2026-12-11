@@ -1,6 +1,7 @@
 """Command execution and one-second cancellation, independent of Kafka/Android."""
 from dataclasses import asdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from copy import copy
 from contextvars import copy_context
 from datetime import datetime
 import json
@@ -62,6 +63,31 @@ class CommandExecutor:
         self.now, self.wall, self.sleep = now, wall, sleep
         self.trade_authorizer = TradeAuthorizer(config or {})
 
+        self._timers = None
+        self._jobs = set()
+
+    def drain_iocs(self):
+        if self._timers is not None:
+            self._timers.shutdown(wait=True)
+            self._timers = None
+        self._collect()
+
+    def _collect(self):
+        for job in tuple(self._jobs):
+            if job.done():
+                self._jobs.remove(job)
+                job.result()
+
+    def _run_timer(self, client, command, reference, deadline):
+        # SQLite connections belong to the thread which created them. Each
+        # callback claims the same durable reference as startup recovery.
+        worker = copy(self)
+        worker.journal = type(self.journal)(self.journal.path, self.journal.binding)
+        try:
+            worker._cancel_on_deadline(client, command, reference, deadline)
+        finally:
+            worker.journal.close()
+
     def preflight(self, client):
         # Both observations must belong to this same immutable session client.
         # Unlocks and order writes remain on the command thread after both reads.
@@ -78,7 +104,13 @@ class CommandExecutor:
             # replay a write from inside the active command.
             reporter(error, client=client)
 
-    def execute(self, command):
+    def execute(self, command, *, background_ioc=False):
+        if self._jobs:
+            if not background_ioc:
+                wait(self._jobs)
+            elif len(self._jobs) >= 2:
+                wait(self._jobs, return_when=FIRST_COMPLETED)
+            self._collect()
         if not self.journal.claim(command.command_id, asdict(command), semantic_digest=command_fingerprint(command)):
             previous = self.journal.get(command.command_id)
             self.emit(command, "duplicate", "Command was already recorded; it was not resent.", previous_state=previous["state"])
@@ -98,7 +130,7 @@ class CommandExecutor:
             if isinstance(command, CancelCommand):
                 self.cancel_command(client, command)
             else:
-                self.submit(client, command)
+                self.submit(client, command, background_ioc=background_ioc)
         except Exception as exc:
             self._report_session_error(exc, client)
             record = self.journal.get(command.command_id)
@@ -117,7 +149,7 @@ class CommandExecutor:
             self.journal.claim(command.command_id, asdict(command), semantic_digest=command_fingerprint(command),
                                refusal=reason, issued_at=issued_at)
 
-    def submit(self, client, command):
+    def submit(self, client, command, *, background_ioc=False):
         quantity, price = command.quantity, command.limit_price
         kind = "timed-cancel" if command.order_type == "fok" else command.order_type
         allow_pre_post, details = command.allow_pre_post, {}
@@ -161,13 +193,23 @@ class CommandExecutor:
             self.emit(command, *outcome, execution=details)
             return
         if deadline is not None:
-            remaining = deadline - self.now()
-            if remaining > 0:
-                self.sleep(remaining)
-            self.timed_cancel(client, command.command_id, reference, command=command,
-                              deadline_missed=self.now() > deadline + 0.05)
+            if background_ioc:
+                if self._timers is None:
+                    self._timers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="zhuorui-ioc")
+                job = self._timers.submit(copy_context().run, self._run_timer,
+                                          client, command, reference, deadline)
+                self._jobs.add(job)
+            else:
+                self._cancel_on_deadline(client, command, reference, deadline)
         else:
             self.emit(command, "submitted", "Broker acknowledged the order; acknowledgement does not establish a fill.", order_reference=reference, quantity=quantity, execution=details)
+
+    def _cancel_on_deadline(self, client, command, reference, deadline):
+        remaining = deadline - self.now()
+        if remaining > 0:
+            self.sleep(remaining)
+        self.timed_cancel(client, command.command_id, reference, command=command,
+                          deadline_missed=self.now() > deadline + 0.05)
 
     def timed_cancel(self, client, command_id, reference, *, command=None, deadline_missed=False):
         if not self.journal.claim_ioc_cancel(command_id, reference):

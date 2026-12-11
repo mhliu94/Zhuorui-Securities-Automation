@@ -255,7 +255,11 @@ def handle_record(record, config, settings, executor, emit):
             executor.reject_before_execution(command, str(exc), issued_at)
             raise
         with latency.span("command_execution", "execute", payload):
-            executor.execute(command)
+            if (getattr(command, "order_type", None) == "fok"
+                    and str(payload.get("trading_mode", "")).strip().upper() != "T"):
+                executor.execute(command, background_ioc=True)
+            else:
+                executor.execute(command)
     except ApiError as exc:
         emit(command, "rejected", str(exc), command_id=command.command_id if command else message_id)
 
@@ -306,7 +310,7 @@ def _run_listener(config_path):
         log_previous_run(settings.state_file)
         settings.stop_file.unlink(missing_ok=True)
         state.update(pid=os.getpid())
-        journal = producer = consumer = publisher = None
+        journal = producer = consumer = publisher = executor = None
         stage, shutdown_reason = "journal_open", "stop_request"
         started = time.monotonic()
         try:
@@ -398,6 +402,8 @@ def _run_listener(config_path):
                 except Exception as exc:
                     cleanup_errors.append(label)
                     log_event("api.lifecycle", "Shutdown cleanup failed.", level="ERROR", error=exc, stage=label)
+            if executor is not None:
+                cleanup("IOC timers", executor.drain_iocs)
             if consumer is not None:
                 cleanup("consumer", lambda: consumer.close(autocommit=False, timeout_ms=10000))
             if publisher is not None:

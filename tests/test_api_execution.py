@@ -200,6 +200,27 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(self.holdings.requests, ["order_submission"])
         self.assertEqual(self.events[-1][0], "submitted")
 
+    def test_ioc_timer_leaves_intake_free_and_drains_exactly_once(self):
+        started, release = threading.Event(), threading.Event()
+
+        def hold(delay):
+            started.set()
+            self.assertTrue(release.wait(5))
+
+        self.executor.sleep = hold
+        try:
+            self.executor.execute(trade(kind="fok"), background_ioc=True)
+            self.assertTrue(started.wait(2))
+            self.assertEqual(self.journal.get("command-1")["cancel_state"], "pending")
+            self.client.response = {"code": "000000", "data": {"orderTxnReference": "second"}}
+            self.executor.execute(trade("second", kind="fok"), background_ioc=True)
+            self.assertEqual(len(self.client.calls), 2)
+        finally:
+            release.set()
+            self.executor.drain_iocs()
+        self.assertEqual(len(self.client.calls), 4)
+        self.assertEqual(self.journal.pending_cancellations(), [])
+
     def test_fok_waits_one_second_from_verified_reference(self):
         self.client.ack_latency = 0.2
         self.executor.execute(trade(kind="fok"))

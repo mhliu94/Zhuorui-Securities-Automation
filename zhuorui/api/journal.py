@@ -11,7 +11,8 @@ from .signing import canonical
 
 class CommandJournal:
     def __init__(self, path, binding):
-        path = Path(path)
+        self.path = path = Path(path)
+        self.binding = binding
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, timeout=10)
         self.db.row_factory = sqlite3.Row
