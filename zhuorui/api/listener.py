@@ -238,6 +238,9 @@ def handle_record(record, config, settings, executor, emit):
     command = None
     try:
         payload = decode_command(record.value)
+        if payload.get("type") == "REPLAY_ORDER_STATUS":
+            executor.holdings.accept_replay(payload)
+            return
         command = parse_command(payload, config, message_id=message_id, server_id=settings.server_id)
         if command is None:
             return

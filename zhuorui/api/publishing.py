@@ -4,7 +4,7 @@ import json
 import hashlib
 import heapq
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -106,6 +106,51 @@ class HoldingsPublisher:
         self.timer = HoldingsTimer(lambda: self.publish("periodic"), getattr(settings, "holdings_interval_seconds", 30),
                                    self._timer_failed)
         self._orders_in_scheduler = False
+        self._replay = None
+        self._active_lock = threading.Lock()
+        self._active_writes = set()
+
+    @contextmanager
+    def active_write(self, command, phase):
+        # Ephemeral ownership only. A crash must leave the durable dispatch
+        # marker unresolved until exact evidence arrives.
+        identity = (command, phase)
+        with self._active_lock:
+            self._active_writes.add(identity)
+        try:
+            yield
+        finally:
+            with self._active_lock:
+                self._active_writes.discard(identity)
+
+    def accept_replay(self, payload):
+        from .session import binding
+        from .status_replay import StatusReplay
+        if self._replay is None:
+            self._replay = StatusReplay(binding(self.config)["account_id"], self._lookup, self._resend)
+        self._replay.accept(payload)
+
+    def _resend(self, event):
+        key = canonical([event["account_id"], event["order_id"]])
+        self.producer.send(self.settings.order_status_topic, event, key=key).get(timeout=3)
+
+    def _lookup(self, command_id, ticket):
+        from .session import binding
+        # Refusals without a broker ticket live in the original command DB.
+        # Only the exact acknowledged payload is eligible for replay.
+        path = getattr(self.settings, "journal_file", None)
+        if path and Path(path).is_file():
+            with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+                owner = db.execute("SELECT value FROM metadata WHERE key='binding'").fetchone()
+                if not owner or json.loads(owner[0]) != binding(self.config):
+                    raise ApiError("Command journal belongs to another account.")
+                row = db.execute("""SELECT r.payload FROM reported_refusals r JOIN commands c USING(id)
+                    WHERE r.id=? AND c.refusal_reported=1 AND c.reference IS NULL
+                    AND c.state IN ('rejected','disabled','blocked')""", (command_id,)).fetchone()
+                if row:
+                    return json.loads(row[0], parse_float=Decimal)
+        if self.order_journal is not None:
+            return self.order_journal.replay_snapshot(command_id, ticket)
 
     def _timer_failed(self, error):
         log_event("api.publisher", "Publisher worker exited unexpectedly.", level="ERROR", error=error)
@@ -139,7 +184,16 @@ class HoldingsPublisher:
         if not Path(path).is_file():
             return False
         with closing(sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True,timeout=5)) as db:
-            return db.execute("SELECT 1 FROM commands WHERE " + CommandJournal.UNRESOLVED + " LIMIT 1").fetchone() is None
+            rows = db.execute("SELECT id,state,cancel_state FROM commands WHERE " + CommandJournal.UNRESOLVED)
+            for command, state, cancel in rows:
+                if state == "unknown" or cancel == "unknown":
+                    return False
+                with self._active_lock:
+                    if state == "dispatching" and (command, "command") not in self._active_writes:
+                        return False
+                    if cancel == "dispatching" and (command, "cancel") not in self._active_writes:
+                        return False
+            return True
 
     def publish(self, reason):
         from .snapshot import account_snapshot
@@ -227,6 +281,8 @@ class HoldingsPublisher:
                 self.producer.send(self.settings.order_status_topic, event,
                                    key=canonical([route['account_id'], oid])).get(timeout=10)
                 with db:
+                    db.execute("INSERT OR IGNORE INTO reported_refusals(id,payload) VALUES (?,?)",
+                               (cid, canonical(event).decode()))
                     db.execute("UPDATE commands SET refusal_reported=1 WHERE id=?", (cid,))
                 self.orders_published += 1
 
@@ -528,6 +584,8 @@ class HoldingsPublisher:
                 return
 
     def close(self):
+        if self._replay is not None:
+            self._replay.close()
         self.timer.close()
         if self.thread.ident is not None:
             self.requests.put(None)

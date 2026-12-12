@@ -88,6 +88,8 @@ class OrderPublicationJournal:
                     id TEXT PRIMARY KEY, sequence INTEGER NOT NULL,
                     semantic TEXT NOT NULL, payload TEXT NOT NULL,
                     acknowledged_sequence INTEGER NOT NULL DEFAULT 0)""")
+                self.db.execute("""CREATE INDEX IF NOT EXISTS order_publication_command
+                    ON order_publications(json_extract(payload,'$.command_id')) WHERE json_valid(payload)""")
                 existing = self.db.execute(
                     "SELECT value FROM order_publication_metadata WHERE key='binding'").fetchone()
                 if existing and existing[0] != encoded_binding:
@@ -138,7 +140,6 @@ class OrderPublicationJournal:
             raise ApiError("Order snapshot sequence must be assigned by its publication journal.")
         _timestamp(snapshot.get("created_at"))
         updated_at = _timestamp(snapshot.get("updated_at"))
-        semantic = self._semantic(snapshot)
         # Decode the persisted representation so callers cannot mutate input
         # references and fractional JSON values retain Decimal precision.
         prepared = json.loads(_encoded(snapshot), parse_float=Decimal)
@@ -151,6 +152,11 @@ class OrderPublicationJournal:
                     previous = self._restore(row, identity)
                     if prepared["created_at"] != previous["created_at"]:
                         raise ApiError("Order creation timestamp changed; refusing an inconsistent order snapshot.")
+                    for name in ("command_id", "client_order_id"):
+                        if previous.get(name) and prepared.setdefault(name, previous[name]) != previous[name]:
+                            raise ApiError("Order snapshot changed command identity.")
+                semantic = self._semantic(prepared)
+                if row:
                     if semantic == row["semantic"]:
                         return previous
                     if updated_at < _timestamp(previous["updated_at"]):
@@ -173,16 +179,28 @@ class OrderPublicationJournal:
         with self._lock:
             return self.db.execute("SELECT 1 FROM order_publications WHERE id=?", (identity,)).fetchone() is not None
 
+    def replay_snapshot(self, command_id, ticket):
+        with self._lock:
+            rows = self.db.execute("""SELECT * FROM order_publications
+                WHERE json_valid(payload) AND json_extract(payload,'$.command_id')=? LIMIT 2""", (command_id,)).fetchall()
+            if len(rows) != 1 or rows[0]["acknowledged_sequence"] != rows[0]["sequence"]:
+                return None
+            event = self._restore(rows[0], rows[0]["id"])
+            if not ticket or event["order_id"] == ticket:
+                return event
+
     def confirmed_terminal_price(self, snapshot):
         """Reuse the confirmed price only for the same terminal execution."""
         if snapshot["status"] not in {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}:
             return None
         with self._lock:
-            row = self.db.execute("SELECT * FROM order_publications WHERE id=?", (snapshot["order_id"],)).fetchone()
+            identity = self._identity(snapshot)
+            row = self.db.execute("SELECT * FROM order_publications WHERE id=?", (identity,)).fetchone()
             if row is None:
                 return None
-            prior = self._restore(row, snapshot["order_id"])
-            fields = ("account_id", "created_at", "symbol", "side", "quantity", "filled_quantity", "status")
+            prior = self._restore(row, identity)
+            fields = ("account_id", "created_at", "symbol", "side", "quantity", "filled_quantity", "status",
+                      "order_type", "limit_price")
             if all(prior.get(k) == snapshot.get(k) for k in fields):
                 return prior.get("average_fill_price")
             return None

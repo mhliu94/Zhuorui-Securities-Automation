@@ -3,6 +3,7 @@ from dataclasses import asdict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import copy
 from contextvars import copy_context
+from contextlib import nullcontext
 from datetime import datetime
 import json
 from decimal import Decimal, ROUND_FLOOR
@@ -117,6 +118,10 @@ class CommandExecutor:
             # replay a write from inside the active command.
             reporter(error, client=client)
 
+    def _active_write(self, command_id, phase):
+        track = getattr(type(self.holdings), "active_write", None)
+        return track(self.holdings, command_id, phase) if track else nullcontext()
+
     def execute(self, command, *, background_ioc=False):
         if self._jobs:
             if not background_ioc:
@@ -140,10 +145,11 @@ class CommandExecutor:
         try:
             client = self.client_provider()
             self.preflight(client)
-            if isinstance(command, CancelCommand):
-                self.cancel_command(client, command)
-            else:
-                self.submit(client, command, background_ioc=background_ioc)
+            with self._active_write(command.command_id, "command"):
+                if isinstance(command, CancelCommand):
+                    self.cancel_command(client, command)
+                else:
+                    self.submit(client, command, background_ioc=background_ioc)
         except Exception as exc:
             self._report_session_error(exc, client)
             record = self.journal.get(command.command_id)
@@ -228,6 +234,10 @@ class CommandExecutor:
                           deadline_missed=self.now() > deadline + 0.05)
 
     def timed_cancel(self, client, command_id, reference, *, command=None, deadline_missed=False):
+        with self._active_write(command_id, "cancel"):
+            self._send_timed_cancel(client, command_id, reference, command=command, deadline_missed=deadline_missed)
+
+    def _send_timed_cancel(self, client, command_id, reference, *, command, deadline_missed):
         if not self.journal.claim_ioc_cancel(command_id, reference):
             return
         try:

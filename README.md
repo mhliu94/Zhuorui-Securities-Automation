@@ -267,3 +267,19 @@ timestamps retain their original precision. Pickup comparisons across hosts
 include any difference between their clocks.
 
 Live reporting bootstraps the US trading date once and then requests incremental discovery windows. It uses the broker reference and original creation time to resolve missing working orders and exact cancellation requests. The broker's current-day list also discovers orders entered outside the listener.
+
+## Nextgen status recovery
+
+The Kafka listener handles `REPLAY_ORDER_STATUS` separately from trading commands.
+Supply `account_id`, the original `target_command_id`, an offset-aware `ts` and optionally
+the exact `target_order_id`. The worker returns only an already acknowledged, uniquely
+correlated `order-status` snapshot with its original key, sequence and timestamps.
+It accepts requests up to 60 seconds old with five seconds of clock tolerance into the future.
+Only one lookup runs at once, with at most one start per second. A miss stays unresolved.
+No placement, cancellation or broker API call is made by the replay handler.
+
+The API listener keeps the exact acknowledged payload of a ticketless refusal in the
+command database. Ticketed reports use the account-bound order snapshot database.
+A confirmed terminal price is reusable only for the same execution. A partial fill still
+requires fresh pricing. An active write in this process is distinguished from an interrupted
+or unknown write when reporting account eligibility. Restart removes that temporary ownership.

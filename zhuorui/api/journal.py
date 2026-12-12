@@ -20,6 +20,7 @@ class CommandJournal:
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript("""
           CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS reported_refusals (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS commands (
             id TEXT PRIMARY KEY, digest TEXT NOT NULL, payload TEXT NOT NULL,
             state TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,

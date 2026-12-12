@@ -72,6 +72,44 @@ class OrderPublishingTests(unittest.TestCase):
         self.publisher.publish("periodic")
         match = next(call.args[1] for call in self.events() if call.args[1]["order_id"]==row["orderTxnReference"])
         self.assertEqual(match["command_id"],"origin")
+        self.client.reset_mock()
+        self.publisher.accept_replay({"type":"REPLAY_ORDER_STATUS", "account_id":"synthetic-account",
+            "target_command_id":"origin","ts":datetime.now(timezone.utc).isoformat()})
+        self.publisher._replay.close()
+        self.assertEqual(len(self.events()), 2)
+        self.assertEqual(self.events()[1], self.events()[0])
+        self.client.query.assert_not_called()
+
+    def test_confirmed_terminal_price_survives_broker_detail_outage(self):
+        self.current = [order(status="8", filled=10)]
+        self.publisher.publish_orders("order_poll")
+        self.client.query_order_detail.side_effect = ApiError("unavailable")
+        self.publisher.publish_orders("order_poll")
+        self.assertEqual(self.client.query_order_detail.call_count, 1)
+        self.assertEqual(len(self.events()), 2)
+        self.assertEqual(self.events()[-1].args[1], self.events()[0].args[1])
+
+    def test_live_write_is_distinct_from_an_interrupted_or_ambiguous_write(self):
+        from zhuorui.api.journal import CommandJournal
+        from zhuorui.api.session import binding
+        from types import SimpleNamespace
+        journal = CommandJournal(self.settings.journal_file, binding(self.config))
+        self.addCleanup(journal.close)
+        self.publisher.settings = SimpleNamespace(journal_file=journal.path, live_orders_enabled=True)
+        journal.claim("ioc", {"order_type":"fok"})
+        journal.update("ioc", "dispatching")
+        self.assertFalse(self.publisher._effective_enabled())
+        with self.publisher.active_write("ioc", "command"):
+            self.assertTrue(self.publisher._effective_enabled())
+        self.assertFalse(self.publisher._effective_enabled())
+        journal.update("ioc", "submitted", reference="ticket", cancel_state="dispatching")
+        with self.publisher.active_write("other", "cancel"):
+            self.assertFalse(self.publisher._effective_enabled())
+        with self.publisher.active_write("ioc", "cancel"):
+            self.assertTrue(self.publisher._effective_enabled())
+            journal.update("ioc", "submitted", cancel_state="unknown")
+            self.assertFalse(self.publisher._effective_enabled())
+        self.assertFalse(self.publisher._effective_enabled())
 
     def test_ambiguous_cancel_keeps_account_held_until_matching_terminal(self):
         from zhuorui.api.journal import CommandJournal
@@ -123,6 +161,11 @@ class OrderPublishingTests(unittest.TestCase):
         self.assertTrue(all(r["status"]=="REJECTED" and r["filled_quantity"]==0 for r in replies))
         self.publisher.publish_orders("test")
         self.assertEqual(len(self.events()),3)
+        self.publisher.accept_replay({"type":"REPLAY_ORDER_STATUS", "account_id":"synthetic-account",
+            "target_command_id":first["command_id"], "ts":datetime.now(timezone.utc).isoformat()})
+        self.publisher._replay.close()
+        self.assertEqual(len(self.events()),4)
+        self.assertEqual(self.events()[-1].args[1], first)
         self.publisher.close()
 
     def test_every_refresh_queries_and_publishes_full_order_state(self):
@@ -214,7 +257,9 @@ class OrderPublishingTests(unittest.TestCase):
         self.assertEqual(self.events()[-1].args[1]["average_fill_price"], 12)
 
     def test_detail_failure_preserves_known_fill_and_retries_without_blocking_holdings(self):
-        self.current = [order(status="8", filled=10)]
+        # A partial execution can change. It must still request fresh prices
+        # even when an earlier poll already supplied an average.
+        self.current = [order(status="7", filled=4)]
         self.publisher.publish("periodic")
         original = deepcopy(self.events()[-1].args[1])
         self.client.query_order_detail.side_effect = ApiError("Order detail unavailable")
@@ -228,7 +273,7 @@ class OrderPublishingTests(unittest.TestCase):
         self.assertEqual(len(self.events()), 1)
         self.assertIn("complete execution prices", self.state.values["last_orders_error"])
         self.client.query_order_detail.return_value["data"] = {
-            **self.current[0], "bargainList": [{"businessAmount": 10, "businessPrice": "12.125"}]}
+            **self.current[0], "bargainList": [{"businessAmount": 4, "businessPrice": "12.125"}]}
         self.publisher.publish("periodic")
         self.assertEqual(canonical(self.events()[-1].args[1]), canonical(original))
         self.assertIsNone(self.state.values["last_orders_error"])
