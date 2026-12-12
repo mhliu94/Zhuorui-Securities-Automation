@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from zhuorui.monitor.recovery import recovery_status
@@ -49,6 +50,12 @@ class WindowsRecoveryTests(unittest.TestCase):
     def status(self, component="api"):
         return json.loads((self.recovery / "status.json").read_text(encoding="utf-8-sig"))["components"][component]
 
+    def assert_next_attempt(self, minute):
+        # PowerShell can serialize the supplied UTC instant in the host's
+        # local offset. Check the full instant, including the calendar date.
+        actual = datetime.fromisoformat(self.status()["next_attempt_at"].replace("Z", "+00:00"))
+        self.assertEqual(actual, datetime(2026, 9, 21, 0, minute, tzinfo=timezone.utc))
+
     def test_crash_restart_backoff_survives_watchdog_restart(self):
         stubs = r'''
 function Get-RecoveryObservation { return @{state='stopped'; healthy=$false} }
@@ -60,7 +67,7 @@ function Invoke-RecoveryLaunch { Add-Content (Join-Path $Project 'launches') 'la
         self.assertEqual(self.status()["restart_count"], 1)
         self.run_ps(stubs + "Invoke-RecoveryTick $Project ([datetime]'2026-09-21T00:01:00Z')")
         self.assertEqual(self.status()["failures"], 2)
-        self.assertIn("00:03:00", self.status()["next_attempt_at"])
+        self.assert_next_attempt(3)
         self.assertEqual((self.root / "launches").read_text().splitlines(), ["launch", "launch"])
 
     def test_backoff_caps_at_five_minutes(self):
@@ -70,7 +77,7 @@ function Invoke-RecoveryLaunch { throw 'synthetic failure' }
 foreach ($Minute in @(0,1,3,7,12,17)) { Invoke-RecoveryTick $Project (([datetime]'2026-09-21T00:00:00Z').AddMinutes($Minute)) }
 ''')
         self.assertEqual(self.status()["restart_count"], 6)
-        self.assertIn("00:22:00", self.status()["next_attempt_at"])
+        self.assert_next_attempt(22)
 
     def test_intentional_stop_persists_across_watchdog_runs_and_resume(self):
         self.run_ps(r'''
