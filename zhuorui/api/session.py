@@ -1,4 +1,6 @@
-"""Import an existing app session; keep credentials encrypted with Windows DPAPI.
+"""Import an existing app session with platform-specific private storage.
+
+Windows uses DPAPI. Linux uses owner-only JSON in a private directory.
 
 Capture import is local. Neither importer logs in or renews a token.
 mitmproxy is loaded only by the capture importer, not by the API runtime.
@@ -8,6 +10,8 @@ import ctypes
 import hashlib
 import json
 import os
+import stat
+import tempfile
 import time
 from decimal import Decimal
 from pathlib import Path
@@ -61,21 +65,61 @@ def protect(data, *, decrypt=False):
 
 
 def save_session(path, session):
-    encrypted = protect(json.dumps(session, allow_nan=False).encode("utf-8"))
+    data = json.dumps(session, allow_nan=False).encode("utf-8")
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_bytes(encrypted)
-    temporary.replace(path)
+    if os.name == "nt":
+        encrypted = protect(data)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_bytes(encrypted)
+        temporary.replace(path)
+        return
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _check_private_directory(path.parent)
+    # mkstemp creates a unique 0600 file even with a permissive process umask.
+    descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _check_private_directory(path):
+    info = path.stat()
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+        raise SessionError("Linux session directory must be owned by the service user with mode 0700.")
+
+
+def _read_session(path):
+    if os.name == "nt":
+        return protect(path.read_bytes(), decrypt=True)
+    _check_private_directory(path.parent)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) & 0o077):
+            raise SessionError("Linux session must be a regular file owned by the service user with mode 0600.")
+        return stream.read()
 
 
 def load_session(path, config):
     try:
-        session = json.loads(protect(Path(path).read_bytes(), decrypt=True))
+        session = json.loads(_read_session(Path(path)))
     except FileNotFoundError:
         raise SessionError("No imported session. Refresh the app account page, then run import-session.") from None
     except (ValueError, OSError):
-        raise SessionError("Cannot read the session file. Import a fresh session under this Windows user.") from None
+        raise SessionError("Cannot read the session file. Check its format and the service user's access.") from None
     if not isinstance(session, dict) or session.get("version") != 1:
         raise SessionError("Unsupported session file; import the session again.")
     if session.get("binding") != binding(config):

@@ -181,6 +181,30 @@ class SessionImportTests(unittest.TestCase):
         with self.assertRaises(SessionError):
             session_from_flows([candidate], CONFIG, SETTINGS, now=2000)
 
+    @unittest.skipUnless(os.name == "posix", "Private service user storage")
+    def test_session_is_private_and_account_bound_on_linux(self):
+        with TemporaryDirectory() as folder:
+            p = Path(folder) / "private" / "session.json"
+            save_session(p, session())
+            self.assertEqual(p.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(load_session(p, CONFIG)["headers"]["token"], "synthetic-secret")
+            with self.assertRaises(SessionError):
+                load_session(p, {**CONFIG, "account_id": "different"})
+            p.chmod(0o640)
+            with self.assertRaises(SessionError):
+                load_session(p, CONFIG)
+            p.chmod(0o600)
+            link = p.with_name("other.json")
+            link.symlink_to(p)
+            with self.assertRaises(SessionError):
+                load_session(link, CONFIG)
+            p.parent.chmod(0o750)
+            with self.assertRaises(SessionError):
+                load_session(p, CONFIG)
+            with self.assertRaises(SessionError):
+                save_session(p, session())
+
     @unittest.skipUnless(os.name == "nt", "Windows DPAPI")
     def test_storage_is_encrypted_and_bound_to_config(self):
         with TemporaryDirectory() as folder:

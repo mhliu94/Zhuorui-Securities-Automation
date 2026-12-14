@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import signal
 from pathlib import Path
 import threading
 import time
@@ -105,7 +106,7 @@ class ClientProvider:
             except (SessionError, OSError):
                 self.recovery_needed = True
                 self.state.update(session_status="unavailable", last_error="Import the valid login from the configured emulator.")
-                raise SessionError("No usable encrypted session. Import the current emulator login under this Windows user.") from None
+                raise SessionError("No usable saved session. Check session access or import the current emulator login.") from None
 
     def report_error(self, error, *, client=None):
         with self.lock:
@@ -285,15 +286,22 @@ def log_previous_run(state_path):
 
 def run_listener(config_path):
     log_event("api.lifecycle", "API listener starting.", parent_pid=os.getppid())
+    stop_requested = threading.Event()
+    previous_handler = None
+    if threading.current_thread() is threading.main_thread():
+        previous_handler = signal.signal(signal.SIGTERM, lambda *_: stop_requested.set())
     try:
-        return _run_listener(config_path)
+        return _run_listener(config_path, stop_requested)
     except Exception as exc:
         # Includes configuration, lock and session setup failures before the loop.
         log_event("api.lifecycle", "API listener exited with an error.", level="ERROR", error=exc)
         raise
+    finally:
+        if previous_handler is not None:
+            signal.signal(signal.SIGTERM, previous_handler)
 
 
-def _run_listener(config_path):
+def _run_listener(config_path, stop_requested):
     from kafka import KafkaConsumer, KafkaProducer
     from kafka.structs import TopicPartition, OffsetAndMetadata
 
@@ -329,14 +337,22 @@ def _run_listener(config_path):
             producer = KafkaProducer(bootstrap_servers=settings.bootstrap_servers, **connection_settings("kafka-python"), client_id=settings.client_id,
                 value_serializer=canonical, acks="all", retries=3, max_block_ms=10000,
                 request_timeout_ms=10000, bootstrap_timeout_ms=10000)
+            if stop_requested.is_set():
+                return 0
             stage = "session_bootstrap"
             clients.bootstrap()
+            if stop_requested.is_set():
+                return 0
             publisher = HoldingsPublisher(config, settings, producer, clients, state)
             publisher.start()
             executor = CommandExecutor(settings, api_settings, journal, clients, publisher,
                                        record_command_result, config=config)
             stage = "pending_cancellation_recovery"
+            if stop_requested.is_set():
+                return 0
             executor.recover_pending_cancellations()
+            if stop_requested.is_set():
+                return 0
             stage = "kafka_consumer_connect"
             log_event("api.kafka", "Connecting Kafka command consumer.")
             consumer = KafkaConsumer(settings.command_topic, bootstrap_servers=settings.bootstrap_servers, **connection_settings("kafka-python"),
@@ -348,7 +364,7 @@ def _run_listener(config_path):
                       live_orders_enabled=settings.live_orders_enabled)
             next_heartbeat = time.monotonic()
             next_log_heartbeat = next_heartbeat
-            while not settings.stop_file.exists():
+            while not stop_requested.is_set() and not settings.stop_file.exists():
                 stage = "login_recovery"
                 if clients.recover():
                     publisher.request("login_recovery")
@@ -358,7 +374,7 @@ def _run_listener(config_path):
                     raise ApiError("Holdings publisher stopped unexpectedly; order processing has been stopped.")
                 for messages in records.values():
                     for record in messages:
-                        if settings.stop_file.exists():
+                        if stop_requested.is_set() or settings.stop_file.exists():
                             break
                         stage = "command_processing"
                         handle_record(record, config, settings, executor, record_command_result)
@@ -385,7 +401,7 @@ def _run_listener(config_path):
                         next_log_heartbeat = time.monotonic() + 60
                     if clients.recovery_needed and clients.schedule.detected_at is None:
                         clients.refresh_from_emulator()
-            log_event("api.lifecycle", "Stop file observed; finishing queued holdings publications.")
+            log_event("api.lifecycle", "Stop requested; finishing queued holdings publications.")
         except KeyboardInterrupt:
             shutdown_reason = "keyboard_interrupt"
             log_event("api.lifecycle", "Keyboard interrupt received; stopping listener.")
@@ -396,6 +412,8 @@ def _run_listener(config_path):
             state.update(last_error=message)
             raise ApiError(message) from None
         finally:
+            if stop_requested.is_set() and shutdown_reason == "stop_request":
+                shutdown_reason = "sigterm"
             log_event("api.lifecycle", "Listener shutdown started.", reason=shutdown_reason)
             cleanup_errors = []
             def cleanup(label, operation):

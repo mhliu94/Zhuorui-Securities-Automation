@@ -1,6 +1,7 @@
 """API settings extend the existing configuration file."""
 from dataclasses import dataclass
 import math
+import os
 from pathlib import Path
 
 from zhuorui.common.config import load_config, nested_config, ZhuoruiAutomationError
@@ -57,7 +58,7 @@ def load_settings(config_path):
         return value
 
     settings = ApiSettings(
-        session_file=path("session_file", PROJECT_ROOT / "runtime/api/session.dpapi"),
+        session_file=path("session_file", PROJECT_ROOT / "runtime/api" / ("session.dpapi" if os.name == "nt" else "session.json")),
         capture_file=path("capture_file", private / "zhuorui-flows.mitm"),
         apk_file=path("apk_file", private / "zhuorui.apk"),
         request_timeout_seconds=number("request_timeout_seconds", 10),

@@ -85,8 +85,10 @@ emulator**, refresh holdings or Today's Orders, then import within ten minutes:
 .\api_research\.venv\Scripts\python.exe .\zhuorui_api.py import-session
 ```
 
-Both importers encrypt the existing session with Windows DPAPI. Local import is
-not proof of server validity; `check-session` checks that separately. See
+Both importers encrypt the existing session with DPAPI on Windows. The Linux
+service uses an owner-only JSON file (0600) in a private directory (0700).
+Keep this file outside source control and protect backups as credentials.
+Use `check-session` after import to verify server validity. See
 [API setup and recovery](docs/api.md) and [another Windows machine/account](docs/windows-porting.md).
 
 Run direct account queries:
